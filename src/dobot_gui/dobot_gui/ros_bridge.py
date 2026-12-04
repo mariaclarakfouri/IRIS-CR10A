@@ -152,7 +152,8 @@ class RosBridge(Node):
         self._chamar(self.get_joints_client, 'get_joints', GetJoints.Request(),
                      callback, 3.0, extrair)
 
-    def call_move_joint(self, joints, feedback_callback, done_callback, experimento=''):
+    def call_move_joint(self, joints, feedback_callback, done_callback, experimento='',
+                        velocidade=0, aceleracao=0):
         if not self.move_joint_client.wait_for_server(timeout_sec=3.0):
             done_callback(False, 'Servidor da action /move_joint indisponível')
             return
@@ -160,6 +161,8 @@ class RosBridge(Node):
         goal = MoveJoint.Goal()
         goal.joints = [float(j) for j in joints]
         goal.experimento = experimento
+        goal.velocidade_pct = int(velocidade)
+        goal.aceleracao_pct = int(aceleracao)
 
         def _feedback(feedback_msg):
             feedback_callback(feedback_msg.feedback.status)

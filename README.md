@@ -50,6 +50,16 @@ A base da interface:
   alturas. O campo do experimento é o campo de trabalho geral dentro desse corte (o corte só
   diminui, nunca aumenta), e o campo geral não muda. Os movimentos da aba do experimento são
   conferidos também contra o corte. Os cortes ficam em `~/.config/iris/campos_experimentos.json`.
+- **Velocidade e Estabilidade**: calibração no olhômetro. Em posições de teste, o robô faz
+  um vaivém de uma junta (J1, J2 ou J3) com a velocidade e a aceleração escolhidas; a pessoa
+  responde "estável" ou "balançou". Cada teste guarda o que o robô fez de verdade (velocidade
+  e aceleração da junta, pela leitura do robô, e o maior torque de cada junta, só no robô real).
+  A aba mostra o limite de cada junta em cada posição e sugere o próximo degrau. O botão
+  "Calcular as 6 posições sugeridas" escolhe, pelos pontos do campo e pelas massas do modelo
+  (dobot_gui/esforco.py: inércia que a J1 e a J2 aceleram), o maior esforço da J1, o maior da
+  J2, o menor (referência) e três de esforço médio em direções diferentes. Os testes
+  ficam em `~/.config/iris/calibracao_estabilidade.json`; os limites ainda não valem na
+  segurança.
 - **Segurança dos movimentos**: todo movimento por comando (juntas, Home, Robô 3D, levar até
   um ponto) é conferido pelo servidor antes de ir para o robô. O caminho inteiro do MovJ é
   calculado (cinemática direta, a cada 0,5° nas juntas); se o flange, ou a ponta da célula de

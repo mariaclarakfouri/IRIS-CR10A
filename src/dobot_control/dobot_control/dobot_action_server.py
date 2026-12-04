@@ -530,20 +530,24 @@ class DobotActionServer(Node):
         response.message = f'Velocidade ajustada para {percent}%'
         return response
 
-    def _movj(self, juntas):
+    def _movj(self, juntas, velocidade=0, aceleracao=0):
         """Reafirma a velocidade (SpeedFactor) e devolve o comando MovJ, com a
         aceleração limitada pela mesma porcentagem (pelo manual, a aceleração do
         MovJ NÃO é reduzida pela velocidade global, só pelo parâmetro `a`).
+        `velocidade`/`aceleracao` > 0: só para este movimento (testes de
+        estabilidade); nunca passam de VELOCIDADE_MAXIMA_PERMITIDA.
         Devolve (comando, None) ou (None, motivo da recusa)."""
-        p = self._velocidade_pct
+        p = int(velocidade) if velocidade and velocidade > 0 else self._velocidade_pct
         if p is None:
             return None, ('Velocidade ainda não confirmada pelo robô. Mexa no controle '
                           'de velocidade e tente de novo.')
         p = max(1, min(int(p), VELOCIDADE_MAXIMA_PERMITIDA))
+        acel = max(1, min(int(aceleracao), VELOCIDADE_MAXIMA_PERMITIDA)) \
+            if aceleracao and aceleracao > 0 else p
         res = self._send(f'SpeedFactor({p})', lock_timeout=3.0)
         if not res.startswith('0,'):
             return None, f'Robô não aceitou a velocidade {p}%: {res.strip()}'
-        return 'MovJ(joint={' + ', '.join(str(j) for j in juntas) + f'}},a={p})', None
+        return 'MovJ(joint={' + ', '.join(str(j) for j in juntas) + f'}},a={acel})', None
 
     def get_joints_callback(self, request, response):
         if self.dashboard is None:
@@ -810,7 +814,8 @@ class DobotActionServer(Node):
         goal_handle.publish_feedback(feedback_msg)
 
         try:
-            cmd, motivo = self._movj(joints)
+            cmd, motivo = self._movj(joints, int(goal_handle.request.velocidade_pct),
+                                     int(goal_handle.request.aceleracao_pct))
             if cmd is None:
                 result.success = False
                 result.message = motivo

@@ -2,6 +2,11 @@
 float64[6] joints
 # Experimento de onde veio o pedido (vazio = só o campo de trabalho geral).
 string experimento
+# Velocidade e aceleração só deste movimento (% do máximo, como a barra de
+# velocidade); 0 = usar a velocidade escolhida na interface. Nunca passam do
+# limite do servidor. Usadas nos testes da aba Velocidade e Estabilidade.
+int32 velocidade_pct
+int32 aceleracao_pct
 ---
 # Result
 bool success

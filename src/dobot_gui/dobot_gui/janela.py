@@ -902,7 +902,8 @@ class JanelaPrincipal(QWidget):
         """time.sleep que acorda na hora se pedirem para parar."""
         self._parar_evento.wait(segundos)
 
-    def mover_e_esperar(self, joints, ao_status=None, experimento=''):
+    def mover_e_esperar(self, joints, ao_status=None, experimento='', velocidade=0,
+                        aceleracao=0):
         """Chama a action move_joint e bloqueia (na thread de fundo) até o
         resultado. Todo movimento passa pelo ponto de verificação do servidor
         (onde entrará o protocolo de segurança). `ao_status(texto)` recebe cada
@@ -924,7 +925,8 @@ class JanelaPrincipal(QWidget):
             outcome['msg'] = msg
             done_event.set()
 
-        self.ros_node.call_move_joint(list(joints), on_feedback, on_done, experimento)
+        self.ros_node.call_move_joint(list(joints), on_feedback, on_done, experimento,
+                                      velocidade, aceleracao)
         done_event.wait()
         return outcome['ok'], outcome['msg']
 
