@@ -409,17 +409,22 @@ class Estabilidade(Modulo):
         if isinstance(sug, Exception) or not sug:
             self.calcular_txt.setText(f'Não deu para calcular: {sug or "nenhuma posição cabe"}.')
             return
-        # Troca as sugeridas antigas que ainda não têm testes; as testadas ficam.
+        # Troca as sugeridas antigas que ainda não têm testes; as testadas ficam (e a
+        # nova de mesmo nome não entra, para não duplicar).
         self.posicoes = [p for p in self.posicoes if not p.get('sugerida') or p['testes']]
+        testadas = {p['nome'] for p in self.posicoes if p.get('sugerida')}
         agora = datetime.datetime.now().strftime('%d/%m/%Y %H:%M')
         for s_ in sug:
+            if s_['nome'] in testadas:
+                continue
             self.posicoes.append({'id': uuid.uuid4().hex[:12], 'nome': s_['nome'],
                                   'juntas': s_['juntas'], 'criada_em': agora, 'testes': [],
                                   'sugerida': True, 'motivo': s_['motivo'],
                                   'esforco_j1': s_['esforco_j1'],
                                   'esforco_j2': s_['esforco_j2']})
         self._salvar()
-        primeira = next(p['id'] for p in self.posicoes if p.get('sugerida') and not p['testes'])
+        primeira = next((p['id'] for p in self.posicoes if p.get('sugerida') and not p['testes']),
+                        self.posicoes[0]['id'] if self.posicoes else None)
         self._preencher_posicoes(primeira)
         self.calcular_txt.setText(f'{len(sug)} posições sugeridas, na lista “Posição”. Escolha '
                                   'uma e clique em “Levar o robô até a posição”.')

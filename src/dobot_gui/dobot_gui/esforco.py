@@ -145,6 +145,10 @@ def posicoes_sugeridas(verificador, pontos, com_celula=False, ao_progresso=None)
         if ao_progresso:
             ao_progresso(k, len(medidos))
         qq = _para_dentro(modelo, q, FRACAO_PARA_DENTRO)
+        if qq is not None:
+            # Uma volta inteira na J1 deixa o braço no mesmo lugar: usa o ângulo mais
+            # perto de 0°, longe do limite da junta (±360°), para o vaivém caber.
+            qq[0] = round(((qq[0] + 180.0) % 360.0) - 180.0, 3)
         if qq is not None and verificador.verificar(qq, qq)[0]:
             cand.append((nome, qq))
     if not cand:

@@ -59,6 +59,9 @@ EXPERIMENTOS = (
 NOME_EXPERIMENTO = dict(EXPERIMENTOS)
 PASSO_GRAUS = 0.5          # o caminho é conferido a cada passo deste tamanho (por junta)
 TOLERANCIA_MM = 1.0        # arredondamento: até isto além da borda ainda conta como dentro
+# Limite de cada junta do CR10A (graus, convenção Dobot), com uma pequena folga:
+# um MovJ além disso o controlador recusa e pode entrar em alarme.
+LIMITES_JUNTA = (359.0, 359.0, 160.0, 359.0, 359.0, 359.0)
 COMPRIMENTO_CELULA_MM = 67.7   # célula de carga FA7155 (valor com a ponteira, por folga)
 RAIO_CELULA_MM = 44.0          # raio da célula (para a mesa: a ferramenta é um cilindro)
 # Obstáculos do laboratório para o robô INTEIRO: as duas paredes retas criadas
@@ -301,6 +304,13 @@ class VerificadorCampo:
         if campo is None:
             return False, (f'NÃO É SEGURO: {erro}. Sem o campo de trabalho não dá para '
                            'conferir o movimento, então ele foi recusado.')
+        # O limite de cada junta (o caminho do MovJ é reto nos ângulos: basta o destino).
+        for j, (v, lim) in enumerate(zip(alvo, LIMITES_JUNTA)):
+            if abs(float(v)) > lim:
+                return False, (f'NÃO É SEGURO ir para esse ponto: a J{j + 1} iria a {float(v):.1f}°, '
+                               f'além do limite da junta (±{lim:.0f}°). O robô recusaria o '
+                               'movimento e poderia entrar em alarme. Movimento recusado; o robô '
+                               'não se mexeu.')
         qs = self.caminho(inicio, alvo)
         fora, quem, pecas = self._avaliar(campo, qs, experimento)
         dentro = fora <= TOLERANCIA_MM
