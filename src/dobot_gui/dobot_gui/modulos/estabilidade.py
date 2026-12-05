@@ -166,6 +166,21 @@ class Estabilidade(Modulo):
 
     def construir(self):
         self.posicoes = ler_calibracao()
+        # A J1 de cada posição com o ângulo equivalente mais perto de 0° (uma volta
+        # inteira deixa o braço no mesmo lugar, e os testes continuam valendo): longe
+        # do limite da junta (±360°), o vaivém cabe. Corrige posições antigas.
+        mudou = False
+        for pos in self.posicoes:
+            j1 = float(pos['juntas'][0])
+            certa = round(((j1 + 180.0) % 360.0) - 180.0, 3)
+            if abs(certa - j1) > 1e-6:
+                pos['juntas'][0] = certa
+                mudou = True
+        if mudou:
+            try:
+                salvar_calibracao(self.posicoes)
+            except OSError:
+                pass
         self._mov_habilitado = False
         self._ocupado = False
         self._gravando = False
