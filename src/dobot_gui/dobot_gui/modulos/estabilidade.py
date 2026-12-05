@@ -35,7 +35,10 @@ from .tabelas import _tabela
 CALIBRACAO_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'calibracao_estabilidade.json')
 JUNTAS_TESTE = (0, 1, 2)                    # J1, J2, J3 (as que movem massa grande)
 PASSO_PCT = 5
-AMPLITUDES = (10, 15, 20, 30)               # tamanho do vaivém (±graus)
+AMPLITUDES = (10, 15, 20, 30, 45, 60, 90)   # tamanho do vaivém (graus)
+# Lado do vaivém: os dois (em volta da posição) ou só um (sai, vai até lá e volta).
+LADOS = (('ambos', 'Os dois lados'), ('+', 'Só para o lado + (a junta aumenta)'),
+         ('-', 'Só para o lado − (a junta diminui)'))
 AMPLITUDE_PADRAO = 20
 IDAS_E_VOLTAS = 2
 NA_POSICAO_GRAUS = 1.0                      # o robô está "na posição" se todas as juntas a até isto
@@ -49,12 +52,30 @@ NOME_RESPOSTA = {ESTAVEL: 'Estável', BALANCOU: 'Balançou', None: 'falta respon
 
 # --- regras (sem tela) ---------------------------------------------------------
 
-def _da_junta(testes, junta, so_acel_igual=True):
-    """(velocidades estáveis, velocidades que balançaram) da junta. Com
-    so_acel_igual, só os testes com a aceleração igual à velocidade."""
+def _texto_vaivem(amp, lado):
+    """±20° (os dois lados), +20° ou −20° (só um lado)."""
+    if lado == '+':
+        return f'+{amp}°'
+    if lado == '-':
+        return f'−{amp}°'
+    return f'±{amp}°'
+
+def _lado(t):
+    """Lado do vaivém de um teste ('ambos', '+' ou '-'); os antigos eram dos dois lados."""
+    return t.get('lado') or 'ambos'
+
+
+NOME_LADO = {'ambos': 'dos dois lados', '+': 'lado +', '-': 'lado −'}
+
+
+def _da_junta(testes, junta, so_acel_igual=True, lado='ambos'):
+    """(velocidades estáveis, velocidades que balançaram) da junta, naquele lado do
+    vaivém. Com so_acel_igual, só os testes com a aceleração igual à velocidade."""
     est, bal = [], []
     for t in testes:
         if t.get('junta') != junta or t.get('resposta') not in (ESTAVEL, BALANCOU):
+            continue
+        if _lado(t) != lado:
             continue
         if so_acel_igual and t.get('aceleracao') != t.get('velocidade'):
             continue
@@ -62,11 +83,11 @@ def _da_junta(testes, junta, so_acel_igual=True):
     return est, bal
 
 
-def limite_da_junta(testes, junta):
+def limite_da_junta(testes, junta, lado='ambos'):
     """(limite %, aviso). Limite = a maior velocidade estável abaixo da menor que
     balançou (ou a maior estável, se nada balançou). None se não há teste estável
     abaixo. aviso: texto quando as respostas se contradizem."""
-    est, bal = _da_junta(testes, junta)
+    est, bal = _da_junta(testes, junta, lado=lado)
     aviso = ''
     if bal:
         menor_bal = min(bal)
@@ -78,13 +99,14 @@ def limite_da_junta(testes, junta):
     return (max(est) if est else None), aviso
 
 
-def sugestao(testes, junta):
-    """(velocidade sugerida % ou None, texto)."""
-    est, bal = _da_junta(testes, junta)
-    nome = JOINT_NAMES[junta]
+def sugestao(testes, junta, lado='ambos'):
+    """(velocidade sugerida % ou None, texto), para aquele lado do vaivém."""
+    est, bal = _da_junta(testes, junta, lado=lado)
+    nome = f'{JOINT_NAMES[junta]} ({NOME_LADO[lado]})'
+
     if not est and not bal:
         return 10, f'{nome}: comece com 10%.'
-    lim, _aviso = limite_da_junta(testes, junta)
+    lim, _aviso = limite_da_junta(testes, junta, lado)
     if not bal:
         if lim >= VELOCIDADE_MAXIMA_PERMITIDA:
             return None, (f'{nome}: estável até o máximo permitido '
@@ -285,15 +307,19 @@ class Estabilidade(Modulo):
             self.amplitude.addItem(f'±{a}°', a)
         self.amplitude.setCurrentIndex(AMPLITUDES.index(AMPLITUDE_PADRAO))
         self.amplitude.currentIndexChanged.connect(lambda _i: self._atualizar())
+        self.lado = QComboBox()
+        for chave, nome in LADOS:
+            self.lado.addItem(nome, chave)
+        self.lado.currentIndexChanged.connect(lambda _i: self._atualizar())
         for col, (nome, w) in enumerate((('Junta', self.junta), ('Velocidade', self.velocidade),
                                          ('Aceleração', self.aceleracao),
-                                         ('Vaivém', self.amplitude))):
+                                         ('Vaivém', self.amplitude), ('Lado', self.lado))):
             grade.addWidget(rotulo(nome), 0, col)
             grade.addWidget(w, 1, col)
         self.testar_btn = com_icone(QPushButton('Testar'), 'play')
         self.testar_btn.clicked.connect(self._testar)
-        grade.addWidget(self.testar_btn, 1, 4)
-        grade.setColumnStretch(5, 1)
+        grade.addWidget(self.testar_btn, 1, 5)
+        grade.setColumnStretch(6, 1)
         c.corpo.addLayout(grade)
 
         self.cabe_txt = rotulo('', 'cartaoTexto')
@@ -340,6 +366,15 @@ class Estabilidade(Modulo):
         apagar.clicked.connect(self._apagar_teste)
         botoes.addWidget(apagar)
         botoes.addStretch(1)
+        apagar_pos = QPushButton('Apagar os testes desta posição')
+        apagar_pos.setObjectName('discreto')
+        apagar_pos.clicked.connect(lambda: self._apagar_varios(so_esta=True))
+        apagar_todos = QPushButton('Apagar todos os testes')
+        apagar_todos.setObjectName('discreto')
+        apagar_todos.setToolTip('Apaga os testes de todas as posições; as posições ficam.')
+        apagar_todos.clicked.connect(lambda: self._apagar_varios(so_esta=False))
+        botoes.addWidget(apagar_pos)
+        botoes.addWidget(apagar_todos)
         c.corpo.addLayout(botoes)
         return c
 
@@ -501,8 +536,9 @@ class Estabilidade(Modulo):
         self.aceleracao.setCurrentIndex(self.velocidade.currentIndex())
         self._atualizar()
 
-    def _amplitude_segura(self, q0, junta, pedida):
-        """Maior vaivém (≤ pedido, de 5 em 5°) cujo caminho inteiro é seguro, ou 0."""
+    def _amplitude_segura(self, q0, junta, pedida, lado='ambos'):
+        """Maior vaivém (≤ pedido, de 5 em 5°) cujo caminho inteiro é seguro, ou 0.
+        lado 'ambos': ±a em volta da posição; '+' ou '-': só para aquele lado."""
         if self._verificador is None:
             ponta = getattr(self.janela.ros_node, 'ponta', 'nada')
             self._verificador = VerificadorCampo(
@@ -512,8 +548,13 @@ class Estabilidade(Modulo):
             mais, menos = list(q0), list(q0)
             mais[junta] += a
             menos[junta] -= a
-            if all(self._verificador.verificar(x, y)[0]
-                   for x, y in ((q0, mais), (mais, menos), (menos, q0))):
+            if lado == '+':
+                trechos = ((q0, mais), (mais, q0))
+            elif lado == '-':
+                trechos = ((q0, menos), (menos, q0))
+            else:
+                trechos = ((q0, mais), (mais, menos), (menos, q0))
+            if all(self._verificador.verificar(x, y)[0] for x, y in trechos):
                 return a
             a -= 5
         return 0
@@ -526,7 +567,8 @@ class Estabilidade(Modulo):
         vel, acel = self.velocidade.currentData(), self.aceleracao.currentData()
         pedida = self.amplitude.currentData()
         q0 = list(pos['juntas'])
-        amp = self._amplitude_segura(q0, junta, pedida)
+        lado = self.lado.currentData()
+        amp = self._amplitude_segura(q0, junta, pedida, lado)
         if amp == 0:
             self.janela.avisar_inseguro(
                 f'NÃO É SEGURO fazer o vaivém da {JOINT_NAMES[junta]} nesta posição: nem com '
@@ -534,34 +576,39 @@ class Estabilidade(Modulo):
                 'Escolha outra posição ou outra junta.')
             return
         robo = 'gêmeo' if self.janela.sim_mode else 'robô'
-        reduzido = (f'ATENÇÃO: o vaivém vai ser ±{amp}°, e não ±{pedida}°. Maior que isso, '
-                    'o caminho sairia do campo de trabalho nesta posição.\n\n'
-                    if amp < pedida else '')
+        reduzido = (f'ATENÇÃO: o vaivém vai ser {_texto_vaivem(amp, lado)}, e não '
+                    f'{_texto_vaivem(pedida, lado)}. Maior que isso, o caminho sairia do campo '
+                    'de trabalho nesta posição.\n\n' if amp < pedida else '')
         real = ('' if self.janela.sim_mode else
                 '\n\nRobô REAL: fique com a mão perto da EMERGÊNCIA e olhe a mesa.')
         if not self.janela.confirmar(
                 'Testar estabilidade',
                 f'{reduzido}O {robo} vai fazer {IDAS_E_VOLTAS} idas e voltas da '
-                f'{JOINT_NAMES[junta]}, ±{amp}° em volta de “{pos["nome"]}”, com velocidade '
-                f'{vel}% e aceleração {acel}%.{real}', 'Testar'):
+                f'{JOINT_NAMES[junta]}, {_texto_vaivem(amp, lado)} a partir de “{pos["nome"]}”, '
+                f'com velocidade {vel}% e aceleração {acel}%.{real}', 'Testar'):
             return
         self._teste_atual = {'junta': junta, 'velocidade': vel, 'aceleracao': acel,
-                             'amplitude': amp, 'amplitude_pedida': pedida}
+                             'amplitude': amp, 'amplitude_pedida': pedida, 'lado': lado}
         self._amostras = []
         self._gravando = True
         self._ocupado = True
         self._atualizar()
         self.janela.iniciar_acao(
             f'Teste da {JOINT_NAMES[junta]} a {vel}%',
-            f'Teste de estabilidade em “{pos["nome"]}”: {JOINT_NAMES[junta]} ±{amp}°, '
+            f'Teste de estabilidade em “{pos["nome"]}”: {JOINT_NAMES[junta]} '
+            f'{_texto_vaivem(amp, lado)}, '
             f'velocidade {vel}%, aceleração {acel}%.')
         alvos = []
+        sinais = {'+': (1,), '-': (-1,)}.get(lado, (1, -1))
         for _ in range(IDAS_E_VOLTAS):
-            for sinal in (1, -1):
+            for sinal in sinais:
                 q = list(q0)
                 q[junta] += sinal * amp
                 alvos.append(q)
-        alvos.append(list(q0))
+                if lado in ('+', '-'):
+                    alvos.append(list(q0))         # só um lado: vai e volta à posição
+        if lado not in ('+', '-'):
+            alvos.append(list(q0))
 
         def correr():
             ok, msg = True, ''
@@ -614,9 +661,38 @@ class Estabilidade(Modulo):
                         f'{t["aceleracao"]}%): {NOME_RESPOSTA[resposta].lower()}.')
         self._teste_atual = None
         # Já deixa escolhida a velocidade sugerida para o próximo teste.
-        prox, _txt = sugestao(self._pos()['testes'], t['junta'])
+        prox, _txt = sugestao(self._pos()['testes'], t['junta'], _lado(t))
         if prox is not None:
             self.velocidade.setCurrentIndex(self.velocidade.findData(prox))
+        self._atualizar()
+
+    def _apagar_varios(self, so_esta):
+        """Apaga os testes desta posição (ou de todas), com confirmação e cópia de
+        segurança do arquivo. As posições ficam."""
+        alvo = [self._pos()] if so_esta else list(self.posicoes)
+        alvo = [p for p in alvo if p is not None and p['testes']]
+        n = sum(len(p['testes']) for p in alvo)
+        if not n:
+            return
+        onde = f'da posição “{alvo[0]["nome"]}”' if so_esta else 'de todas as posições'
+        if not self.janela.confirmar('Apagar testes',
+                                     f'Apagar os {n} testes {onde}? As posições ficam. Uma cópia '
+                                     'do arquivo antes de apagar fica guardada ao lado.',
+                                     'Apagar'):
+            return
+        base = CALIBRACAO_PATH.replace('.json', datetime.datetime.now().strftime(
+            '-antes-de-apagar-%Y%m%d-%H%M%S'))
+        copia, k = base + '.json', 2
+        while os.path.exists(copia):          # duas no mesmo segundo: não sobrescreve
+            copia, k = f'{base}-{k}.json', k + 1
+        try:
+            salvar_calibracao(self.posicoes, copia)
+        except OSError:
+            pass
+        for p in alvo:
+            p['testes'] = []
+        self._salvar()
+        self.janela.log(f'{n} testes de estabilidade apagados ({onde}). Cópia em {copia}.')
         self._atualizar()
 
     def _apagar_teste(self):
@@ -636,33 +712,38 @@ class Estabilidade(Modulo):
 
     def _atualizar_cabe(self, pos, junta):
         """Mostra, antes do teste, o maior vaivém que cabe nesta posição para a junta
-        escolhida (a conta é guardada por posição e junta)."""
+        escolhida: dos dois lados e só para cada lado (guardado por posição e junta)."""
         if pos is None or junta is None:
             self.cabe_txt.setText('')
             return
-        pedida = self.amplitude.currentData()
+        pedida, lado = self.amplitude.currentData(), self.lado.currentData()
         guardadas = self.__dict__.setdefault('_cabe_guardado', {})
         chave = (pos['id'], tuple(pos['juntas']), junta)
         if chave not in guardadas:
             try:
-                guardadas[chave] = self._amplitude_segura(list(pos['juntas']), junta,
-                                                          max(AMPLITUDES))
+                guardadas[chave] = {l: self._amplitude_segura(list(pos['juntas']), junta,
+                                                              max(AMPLITUDES), l)
+                                    for l, _n in LADOS}
             except Exception:      # noqa: BLE001 — sem a conta, o teste confere na hora
                 guardadas[chave] = None
         cabe = guardadas[chave]
-        nome = JOINT_NAMES[junta]
         if cabe is None:
             self.cabe_txt.setText('')
-        elif cabe == 0:
-            self.cabe_txt.setText(f'Nesta posição, nenhum vaivém da {nome} cabe no campo de '
-                                  'trabalho: escolha outra posição ou outra junta.')
+            return
+        nome = JOINT_NAMES[junta]
+        resumo = (f'Nesta posição, a {nome} cabe com: os dois lados até ±{cabe["ambos"]}°, '
+                  f'só o lado + até {cabe["+"]}°, só o lado − até {cabe["-"]}°.')
+        escolhido = cabe[lado]
+        if escolhido == 0:
+            self.cabe_txt.setText(resumo + ' Do jeito escolhido, nenhum vaivém cabe.')
             self.cabe_txt.setStyleSheet(f'color: {COR["aviso_texto"]};')
-        elif cabe < pedida:
-            self.cabe_txt.setText(f'Nesta posição, a {nome} só cabe com ±{cabe}°: o teste vai ser '
-                                  f'feito com ±{cabe}°, e não ±{pedida}°.')
+        elif escolhido < pedida:
+            self.cabe_txt.setText(resumo + f' O teste vai ser feito com '
+                                  f'{_texto_vaivem(escolhido, lado)}, e não '
+                                  f'{_texto_vaivem(pedida, lado)}.')
             self.cabe_txt.setStyleSheet(f'color: {COR["aviso_texto"]};')
         else:
-            self.cabe_txt.setText(f'Nesta posição, a {nome} cabe com até ±{cabe}°.')
+            self.cabe_txt.setText(resumo)
             self.cabe_txt.setStyleSheet(f'color: {COR["texto_fraco"]};')
 
     def _atualizar_posicao_txt(self):
@@ -706,26 +787,30 @@ class Estabilidade(Modulo):
         else:
             self.pergunta_txt.setText('')
         self._atualizar_cabe(pos, junta)
-        _prox, texto = sugestao(testes, junta) if pos else (None, 'Grave uma posição de teste.')
+        _prox, texto = (sugestao(testes, junta, self.lado.currentData()) if pos
+                        else (None, 'Grave uma posição de teste.'))
         self.sugestao_txt.setText(texto)
 
-        # Limites desta posição.
+        # Limites desta posição, por junta e lado do vaivém.
         partes = []
         for j in JUNTAS_TESTE:
-            lim, aviso = limite_da_junta(testes, j)
-            est, bal = _da_junta(testes, j)
-            if not est and not bal:
-                continue
-            txt = f'{JOINT_NAMES[j]}: limite {lim}%' if lim is not None else \
-                f'{JOINT_NAMES[j]}: sem velocidade estável ainda'
-            menos = [t for t in testes if t['junta'] == j and t.get('aceleracao') !=
-                     t.get('velocidade') and t.get('resposta') == ESTAVEL]
-            if menos:
-                txt += ' · estável com menos aceleração: ' + ', '.join(
-                    f'{t["velocidade"]}% com aceleração {t["aceleracao"]}%' for t in menos)
-            if aviso:
-                txt += f' · {aviso}'
-            partes.append(txt)
+            for lado, _nome in LADOS:
+                lim, aviso = limite_da_junta(testes, j, lado)
+                est, bal = _da_junta(testes, j, lado=lado)
+                if not est and not bal:
+                    continue
+                rot = f'{JOINT_NAMES[j]} {NOME_LADO[lado]}'
+                txt = f'{rot}: limite {lim}%' if lim is not None else \
+                    f'{rot}: sem velocidade estável ainda'
+                menos = [t for t in testes if t['junta'] == j and _lado(t) == lado and
+                         t.get('aceleracao') != t.get('velocidade') and
+                         t.get('resposta') == ESTAVEL]
+                if menos:
+                    txt += ' · estável com menos aceleração: ' + ', '.join(
+                        f'{t["velocidade"]}% com aceleração {t["aceleracao"]}%' for t in menos)
+                if aviso:
+                    txt += f' · {aviso}'
+                partes.append(txt)
         self.limites_txt.setText('Limites nesta posição (velocidade e aceleração iguais): '
                                  + ('; '.join(partes) if partes else 'nenhum teste respondido.'))
         curtos = [t for t in testes if t.get('vel_max') is not None and
@@ -746,9 +831,11 @@ class Estabilidade(Modulo):
             pedida = VEL_MAX_JUNTA[t['junta']] * t['velocidade'] / 100.0
             chegou = (t.get('vel_max') or 0.0) / pedida if pedida else 0.0
             valores = [JOINT_NAMES[t['junta']], f'{t["velocidade"]}%', f'{t["aceleracao"]}%',
-                       (f'±{t["amplitude"]}° (pediu ±{t["amplitude_pedida"]}°)'
+                       (f'{_texto_vaivem(t["amplitude"], t.get("lado"))} (pediu '
+                        f'{_texto_vaivem(t["amplitude_pedida"], t.get("lado"))})'
                         if t.get('amplitude_pedida', t['amplitude']) != t['amplitude']
-                        else f'±{t["amplitude"]}°'), NOME_RESPOSTA.get(t.get('resposta'), '?'),
+                        else _texto_vaivem(t['amplitude'], t.get('lado'))),
+                       NOME_RESPOSTA.get(t.get('resposta'), '?'),
                        '—' if t.get('vel_max') is None else f'{t["vel_max"]:.0f} °/s',
                        '—' if t.get('vel_max') is None else f'{100 * chegou:.0f}%',
                        '—' if t.get('acel_max') is None else f'{t["acel_max"]:.0f} °/s²', tor]
