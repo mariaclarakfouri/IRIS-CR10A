@@ -269,6 +269,7 @@ class Estabilidade(Modulo):
         for a in AMPLITUDES:
             self.amplitude.addItem(f'±{a}°', a)
         self.amplitude.setCurrentIndex(AMPLITUDES.index(AMPLITUDE_PADRAO))
+        self.amplitude.currentIndexChanged.connect(lambda _i: self._atualizar())
         for col, (nome, w) in enumerate((('Junta', self.junta), ('Velocidade', self.velocidade),
                                          ('Aceleração', self.aceleracao),
                                          ('Vaivém', self.amplitude))):
@@ -280,6 +281,9 @@ class Estabilidade(Modulo):
         grade.setColumnStretch(5, 1)
         c.corpo.addLayout(grade)
 
+        self.cabe_txt = rotulo('', 'cartaoTexto')
+        self.cabe_txt.setWordWrap(True)
+        c.corpo.addWidget(self.cabe_txt)
         self.sugestao_txt = rotulo('', 'cartaoTexto')
         self.sugestao_txt.setWordWrap(True)
         c.corpo.addWidget(self.sugestao_txt)
@@ -515,18 +519,19 @@ class Estabilidade(Modulo):
                 'Escolha outra posição ou outra junta.')
             return
         robo = 'gêmeo' if self.janela.sim_mode else 'robô'
-        reduzido = (f'\n\nO vaivém foi reduzido de ±{pedida}° para ±{amp}°: maior que isso, '
-                    'o caminho sairia do campo de trabalho.' if amp < pedida else '')
+        reduzido = (f'ATENÇÃO: o vaivém vai ser ±{amp}°, e não ±{pedida}°. Maior que isso, '
+                    'o caminho sairia do campo de trabalho nesta posição.\n\n'
+                    if amp < pedida else '')
         real = ('' if self.janela.sim_mode else
                 '\n\nRobô REAL: fique com a mão perto da EMERGÊNCIA e olhe a mesa.')
         if not self.janela.confirmar(
                 'Testar estabilidade',
-                f'O {robo} vai fazer {IDAS_E_VOLTAS} idas e voltas da {JOINT_NAMES[junta]}, '
-                f'±{amp}° em volta de “{pos["nome"]}”, com velocidade {vel}% e aceleração '
-                f'{acel}%.{reduzido}{real}', 'Testar'):
+                f'{reduzido}O {robo} vai fazer {IDAS_E_VOLTAS} idas e voltas da '
+                f'{JOINT_NAMES[junta]}, ±{amp}° em volta de “{pos["nome"]}”, com velocidade '
+                f'{vel}% e aceleração {acel}%.{real}', 'Testar'):
             return
         self._teste_atual = {'junta': junta, 'velocidade': vel, 'aceleracao': acel,
-                             'amplitude': amp}
+                             'amplitude': amp, 'amplitude_pedida': pedida}
         self._amostras = []
         self._gravando = True
         self._ocupado = True
@@ -614,6 +619,37 @@ class Estabilidade(Modulo):
     # Atualização da tela
     # ------------------------------------------------------------------
 
+    def _atualizar_cabe(self, pos, junta):
+        """Mostra, antes do teste, o maior vaivém que cabe nesta posição para a junta
+        escolhida (a conta é guardada por posição e junta)."""
+        if pos is None or junta is None:
+            self.cabe_txt.setText('')
+            return
+        pedida = self.amplitude.currentData()
+        guardadas = self.__dict__.setdefault('_cabe_guardado', {})
+        chave = (pos['id'], tuple(pos['juntas']), junta)
+        if chave not in guardadas:
+            try:
+                guardadas[chave] = self._amplitude_segura(list(pos['juntas']), junta,
+                                                          max(AMPLITUDES))
+            except Exception:      # noqa: BLE001 — sem a conta, o teste confere na hora
+                guardadas[chave] = None
+        cabe = guardadas[chave]
+        nome = JOINT_NAMES[junta]
+        if cabe is None:
+            self.cabe_txt.setText('')
+        elif cabe == 0:
+            self.cabe_txt.setText(f'Nesta posição, nenhum vaivém da {nome} cabe no campo de '
+                                  'trabalho: escolha outra posição ou outra junta.')
+            self.cabe_txt.setStyleSheet(f'color: {COR["aviso_texto"]};')
+        elif cabe < pedida:
+            self.cabe_txt.setText(f'Nesta posição, a {nome} só cabe com ±{cabe}°: o teste vai ser '
+                                  f'feito com ±{cabe}°, e não ±{pedida}°.')
+            self.cabe_txt.setStyleSheet(f'color: {COR["aviso_texto"]};')
+        else:
+            self.cabe_txt.setText(f'Nesta posição, a {nome} cabe com até ±{cabe}°.')
+            self.cabe_txt.setStyleSheet(f'color: {COR["texto_fraco"]};')
+
     def _atualizar_posicao_txt(self):
         pos = self._pos()
         if pos is None:
@@ -654,6 +690,7 @@ class Estabilidade(Modulo):
                 f'{pendente["velocidade"]}% (aceleração {pendente["aceleracao"]}%)?')
         else:
             self.pergunta_txt.setText('')
+        self._atualizar_cabe(pos, junta)
         _prox, texto = sugestao(testes, junta) if pos else (None, 'Grave uma posição de teste.')
         self.sugestao_txt.setText(texto)
 
@@ -694,7 +731,9 @@ class Estabilidade(Modulo):
             pedida = VEL_MAX_JUNTA[t['junta']] * t['velocidade'] / 100.0
             chegou = (t.get('vel_max') or 0.0) / pedida if pedida else 0.0
             valores = [JOINT_NAMES[t['junta']], f'{t["velocidade"]}%', f'{t["aceleracao"]}%',
-                       f'±{t["amplitude"]}°', NOME_RESPOSTA.get(t.get('resposta'), '?'),
+                       (f'±{t["amplitude"]}° (pediu ±{t["amplitude_pedida"]}°)'
+                        if t.get('amplitude_pedida', t['amplitude']) != t['amplitude']
+                        else f'±{t["amplitude"]}°'), NOME_RESPOSTA.get(t.get('resposta'), '?'),
                        '—' if t.get('vel_max') is None else f'{t["vel_max"]:.0f} °/s',
                        '—' if t.get('vel_max') is None else f'{100 * chegou:.0f}%',
                        '—' if t.get('acel_max') is None else f'{t["acel_max"]:.0f} °/s²', tor]
