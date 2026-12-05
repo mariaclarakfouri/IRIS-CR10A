@@ -52,7 +52,8 @@ A base da interface:
   conferidos também contra o corte. Os cortes ficam em `~/.config/iris/campos_experimentos.json`.
 - **Velocidade e Estabilidade**: calibração no olhômetro. Em posições de teste, o robô faz
   um vaivém de uma junta (J1, J2 ou J3) com a velocidade e a aceleração escolhidas; a pessoa
-  responde "estável" ou "balançou". Cada teste guarda o que o robô fez de verdade (velocidade
+  responde "estável" ou "balançou". Cada teste guarda o que o robô fez de verdade (até onde a
+  junta foi para cada lado, com aviso se ela foi bem menos do que o mandado; velocidade
   e aceleração da junta, pela leitura do robô, e o maior torque de cada junta, só no robô real).
   O vaivém pode ir para os dois lados ou só para um (lado + ou lado −), em qualquer posição;
   a aba mostra o limite de cada junta em cada posição, separado por lado, e sugere o próximo

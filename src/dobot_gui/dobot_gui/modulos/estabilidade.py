@@ -155,6 +155,44 @@ def medir(amostras, junta):
     return float(np.abs(v).max()), float(acel.max()) if len(acel) else None, torques
 
 
+def quanto_foi(amostras, junta, q0):
+    """Até onde a junta foi de verdade no vaivém, pela leitura do robô: (graus para o
+    lado +, graus para o lado −), os dois ≥ 0, a partir da posição q0. None sem leitura."""
+    angs = [a[3][junta] for a in amostras if len(a) > 3 and a[3] is not None]
+    if not angs:
+        return None
+    d = np.array(angs, float) - float(q0[junta])
+    return round(float(max(d.max(), 0.0)), 1), round(float(max(-d.min(), 0.0)), 1)
+
+
+def _texto_foi(t):
+    """'+20,0° / −19,8°' (só os lados pedidos), ou '—' sem leitura."""
+    foi = t.get('foi')
+    if not foi:
+        return '—'
+    lado = t.get('lado') or 'ambos'
+    partes = []
+    if lado in ('ambos', '+'):
+        partes.append(f'+{foi[0]:.0f}°')
+    if lado in ('ambos', '-'):
+        partes.append(f'−{foi[1]:.0f}°')
+    return ' / '.join(partes)
+
+
+def _faltou(t):
+    """Texto se a junta foi bem menos do que o vaivém mandado (num dos lados), senão ''."""
+    foi, amp = t.get('foi'), t.get('amplitude')
+    if not foi or not amp:
+        return ''
+    lado = t.get('lado') or 'ambos'
+    faltas = []
+    if lado in ('ambos', '+') and foi[0] < 0.8 * amp:
+        faltas.append(f'para o lado + foi só {foi[0]:.0f}° (mandado {amp}°)')
+    if lado in ('ambos', '-') and foi[1] < 0.8 * amp:
+        faltas.append(f'para o lado − foi só {foi[1]:.0f}° (mandado {amp}°)')
+    return '; '.join(faltas)
+
+
 def ler_calibracao(caminho=CALIBRACAO_PATH):
     try:
         with open(caminho, encoding='utf-8') as f:
@@ -218,7 +256,8 @@ class Estabilidade(Modulo):
         assinar = getattr(self.janela.ros_node, 'assinar_estado', None)
         if callable(assinar):
             assinar(lambda msg: self.estado_recebido.emit(
-                (time.monotonic(), list(msg.velocidade_graus_s), list(msg.torque_nm))))
+                (time.monotonic(), list(msg.velocidade_graus_s), list(msg.torque_nm),
+                 list(msg.angulo_graus))))
 
         self.layout_modulo.addWidget(self._cartao_posicao())
         self.layout_modulo.addWidget(self._cartao_teste())
@@ -353,7 +392,7 @@ class Estabilidade(Modulo):
         self.limites_txt.setWordWrap(True)
         c.corpo.addWidget(self.limites_txt)
         self.tab = _tabela(['Junta', 'Velocidade', 'Aceleração', 'Vaivém', 'Resultado',
-                            'Vel. atingida', 'Da pedida', 'Acel. atingida',
+                            'Foi de verdade', 'Vel. atingida', 'Da pedida', 'Acel. atingida',
                             'Torque máx. (N·m)'], 0)
         self.tab.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tab.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -634,6 +673,13 @@ class Estabilidade(Modulo):
         if ok and self._teste_atual is not None and pos is not None:
             t = dict(self._teste_atual)
             vmax, amax, torques = medir(self._amostras, t['junta'])
+            t['foi'] = quanto_foi(self._amostras, t['junta'], pos['juntas'])
+            if _faltou(t):
+                self.janela.log(f'ATENÇÃO, teste da {JOINT_NAMES[t["junta"]]}: pela leitura do '
+                                f'robô, {_faltou(t)}.', 'AVISO')
+                self.janela.alerta.mostrar(
+                    f'A {JOINT_NAMES[t["junta"]]} não foi até onde foi mandada: {_faltou(t)}. '
+                    'Veja a coluna “Foi de verdade”.', 'aviso')
             t.update({'resposta': None, 'quando': datetime.datetime.now().isoformat(
                 timespec='seconds'), 'vel_max': vmax, 'acel_max': amax, 'torque_max': torques})
             pos['testes'].append(t)
@@ -836,6 +882,7 @@ class Estabilidade(Modulo):
                         if t.get('amplitude_pedida', t['amplitude']) != t['amplitude']
                         else _texto_vaivem(t['amplitude'], t.get('lado'))),
                        NOME_RESPOSTA.get(t.get('resposta'), '?'),
+                       _texto_foi(t),
                        '—' if t.get('vel_max') is None else f'{t["vel_max"]:.0f} °/s',
                        '—' if t.get('vel_max') is None else f'{100 * chegou:.0f}%',
                        '—' if t.get('acel_max') is None else f'{t["acel_max"]:.0f} °/s²', tor]
