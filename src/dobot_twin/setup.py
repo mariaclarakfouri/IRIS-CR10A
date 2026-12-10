@@ -19,6 +19,7 @@ setup(
         (os.path.join('share', package_name, 'worlds'), glob('worlds/*.world')),
         (os.path.join('share', package_name, 'meshes', 'cr10'), glob('meshes/cr10/*.STL')),
         (os.path.join('share', package_name, 'meshes', 'celula'), glob('meshes/celula/*.stl')),
+        (os.path.join('share', package_name, 'meshes', 'covvi'), glob('meshes/covvi/*.stl')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -34,6 +35,7 @@ setup(
     entry_points={
         'console_scripts': [
             'gemeo_espelho = dobot_twin.espelho_node:main',
+            'gemeo_ferramenta = dobot_twin.ferramenta_node:main',
         ],
     },
 )

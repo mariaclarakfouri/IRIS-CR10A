@@ -49,7 +49,9 @@ from .constantes import (
 )
 from .homes import (DICA_ARRASTAR, DICA_ARRASTAR_SIM, HOME_PADRAO, NOME_HOME, TEXTO_DRAG,
                     TEXTO_SAIR_DRAG, CartaoHome, texto_juntas)
-from .modulos import MODULO_REGISTRO, MODULOS
+from .gerenciamento import AreaGerenciamento
+from .modulos import MODULO_REGISTRO, MODULOS, MODULOS_GERENCIAMENTO
+from .seguranca import ler_ferramenta_na_ponta, salvar_ferramenta_na_ponta
 from .tema import COR, app_icon, make_icon
 from .widgets import (
     Alerta,
@@ -300,7 +302,13 @@ class JanelaPrincipal(QWidget):
 
         self._nav = QButtonGroup(self)
         self._nav.setExclusive(True)
-        self._paginas = []
+        # _paginas: TODOS os módulos (a janela avisa cada um das leituras,
+        # configurações etc.). _abas: o que aparece na barra, na ordem; os
+        # módulos de segurança ficam juntos numa aba só, a Gerenciamento.
+        self._paginas = list(self.modulos) + [self.registro]
+        self._abas = []
+        self._gerenciados = [m for cls in MODULOS_GERENCIAMENTO
+                             for m in self.modulos if type(m) is cls]
 
         def item(modulo):
             b = QPushButton(f'  {modulo.NOME}')
@@ -310,14 +318,20 @@ class JanelaPrincipal(QWidget):
             b.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Expanding)
             b.setIcon(make_icon(modulo.ICONE, COR['texto_fraco']))
             b.setIconSize(QSize(16, 16))
-            idx = len(self._paginas)
-            self._paginas.append(modulo)
+            idx = len(self._abas)
+            self._abas.append(modulo)
             b.clicked.connect(lambda _c, i=idx: self.mostrar_pagina(i))
             self._nav.addButton(b, idx)
             lay.addWidget(b)
 
         for m in self.modulos:
-            item(m)
+            if m not in self._gerenciados:
+                item(m)
+        lay.addSpacing(8)
+        lay.addWidget(separador_vertical())
+        lay.addSpacing(8)
+        self.gerenciamento = None        # montada em _montar_conteudo
+        item(AreaGerenciamento)
         lay.addSpacing(8)
         lay.addWidget(separador_vertical())
         lay.addSpacing(8)
@@ -339,28 +353,42 @@ class JanelaPrincipal(QWidget):
         lay.addWidget(self.atividade)
 
         self.paginas = QStackedWidget()
-        for modulo in self._paginas:
-            pagina = QWidget()
-            pagina.setObjectName('pagina')
-            pl = QVBoxLayout(pagina)
-            pl.setContentsMargins(0, 0, 8, 0)
-            pl.setSpacing(4)
-            pl.addWidget(rotulo(modulo.NOME, 'paginaTitulo'))
-            desc = rotulo(modulo.DESCRICAO, 'paginaDescricao')
-            desc.setWordWrap(True)
-            pl.addWidget(desc)
-            pl.addSpacing(12)
-            pl.addWidget(modulo, 1)
-            rolagem = QScrollArea()
-            rolagem.setObjectName('rolagem')
-            rolagem.setWidgetResizable(True)
-            rolagem.setFrameShape(QFrame.NoFrame)
-            rolagem.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            rolagem.setWidget(pagina)
-            self.paginas.addWidget(rolagem)
+        for i, aba in enumerate(self._abas):
+            if aba is AreaGerenciamento:
+                self.gerenciamento = AreaGerenciamento(self, self._gerenciados,
+                                                       self._embrulhar)
+                self._abas[i] = self.gerenciamento
+                self.paginas.addWidget(self._embrulhar(self.gerenciamento, rolagem=False))
+            else:
+                self.paginas.addWidget(self._embrulhar(aba))
         lay.addWidget(self.paginas, 1)
         self.mostrar_pagina(0)
         return conteudo
+
+    @staticmethod
+    def _embrulhar(modulo, titulo=True, rolagem=True):
+        """A página de uma aba: título, descrição e o módulo, com rolagem."""
+        pagina = QWidget()
+        pagina.setObjectName('pagina')
+        pl = QVBoxLayout(pagina)
+        pl.setContentsMargins(0, 0 if titulo else 12, 8 if rolagem else 0, 0)
+        pl.setSpacing(4)
+        if titulo:
+            pl.addWidget(rotulo(modulo.NOME, 'paginaTitulo'))
+        desc = rotulo(modulo.DESCRICAO, 'paginaDescricao')
+        desc.setWordWrap(True)
+        pl.addWidget(desc)
+        pl.addSpacing(12)
+        pl.addWidget(modulo, 1)
+        if not rolagem:
+            return pagina
+        area = QScrollArea()
+        area.setObjectName('rolagem')
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(pagina)
+        return area
 
     def _montar_rodape(self):
         rod = QFrame()
@@ -377,12 +405,14 @@ class JanelaPrincipal(QWidget):
         lay.addWidget(self.rodape_velocidade)
         lay.addWidget(separador_vertical())
         escudo = QLabel()
-        escudo.setPixmap(make_icon('warning', COR['aviso']).pixmap(14, 14))
+        escudo.setPixmap(make_icon('shield', COR['sucesso']).pixmap(14, 14))
         lay.addWidget(escudo)
-        seguranca = rotulo('Segurança ainda não configurada', 'rodapeTexto')
-        seguranca.setToolTip('Os movimentos ainda não passam por verificação de colisão nem por '
-                             'limites das juntas: o protocolo de segurança é a próxima etapa. '
-                             'Teste no gêmeo virtual e com velocidade baixa.')
+        seguranca = rotulo('Segurança ativa', 'rodapeTexto')
+        seguranca.setToolTip(
+            'Todo movimento é conferido antes de ir para o robô: o caminho inteiro fica dentro '
+            'do campo de trabalho, o robô inteiro longe da mesa, das paredes e do teto, e os '
+            'limites das juntas e de velocidade de cada área valem. No drag mode, a posição é '
+            'vigiada e o drag desliga antes de sair do campo.')
         lay.addWidget(seguranca)
         lay.addWidget(separador_vertical())
         self.pose_label = rotulo('', 'rodapeMono')
@@ -434,19 +464,57 @@ class JanelaPrincipal(QWidget):
         self._tooltip_timer.start()
 
     def mostrar_pagina(self, indice):
+        """Mostra a aba `indice` da barra. A Gerenciamento continua desbloqueada ao
+        sair dela (só tranca no Bloquear ou ao fechar o programa)."""
         self.paginas.setCurrentIndex(indice)
         botao = self._nav.button(indice)
         if botao is not None:
             botao.setChecked(True)
         for b in self._nav.buttons():
-            b.setIcon(make_icon(self._paginas[self._nav.id(b)].ICONE,
+            b.setIcon(make_icon(self._abas[self._nav.id(b)].ICONE,
                                 COR['texto'] if b.isChecked() else COR['texto_fraco']))
+
+    def mostrar_modulo(self, modulo):
+        """Vai para a aba de um módulo (dentro da Gerenciamento, se for de lá:
+        aí a senha é pedida se a área estiver trancada)."""
+        if modulo in self._abas:
+            self.mostrar_pagina(self._abas.index(modulo))
+        elif self.gerenciamento is not None and modulo in self.gerenciamento.modulos:
+            self.gerenciamento.mostrar_modulo(modulo)
+            self.mostrar_pagina(self._abas.index(self.gerenciamento))
 
     def modulo(self, nome):
         for m in self._paginas:
             if m.NOME == nome:
                 return m
         return None
+
+    # ------------------------------------------------------------------
+    # Ferramenta na ponta (uma só para o IRIS inteiro)
+    # ------------------------------------------------------------------
+
+    def ferramenta_na_ponta(self):
+        """A ferramenta na ponta agora (escolhida na aba Campo do Experimento)."""
+        return ler_ferramenta_na_ponta()
+
+    def definir_ferramenta_na_ponta(self, ferramenta):
+        """Troca a ferramenta na ponta: guarda (o servidor de movimento e o gêmeo
+        leem o arquivo) e avisa as abas (os robôs 3D trocam o desenho). Devolve a
+        guardada, ou None se não deu para guardar."""
+        anterior = ler_ferramenta_na_ponta()
+        try:
+            f = salvar_ferramenta_na_ponta(ferramenta)
+        except (OSError, ValueError) as e:
+            self.alerta.mostrar(f'Não deu para trocar a ferramenta: {e}', 'erro')
+            return None
+        if f != anterior:
+            self.log(f'Ferramenta na ponta: {f["nome"]}. O gêmeo, os robôs 3D e a segurança '
+                     'passam a usar ela.')
+        for m in getattr(self, 'modulos', []):
+            aviso = getattr(m, 'ao_mudar_ferramenta', None)
+            if callable(aviso):
+                aviso(f)
+        return f
 
     # ==================================================================
     # Configurações
@@ -928,6 +996,10 @@ class JanelaPrincipal(QWidget):
         self.ros_node.call_move_joint(list(joints), on_feedback, on_done, experimento,
                                       velocidade, aceleracao)
         done_event.wait()
+        if outcome['ok'] and 'passa pela área' in (outcome['msg'] or ''):
+            # A segurança limitou a velocidade (área de velocidade menor do campo).
+            self.log_de_fundo('Velocidade limitada pela segurança: '
+                              + outcome['msg'].split('(', 1)[-1].rstrip(')') + '.')
         return outcome['ok'], outcome['msg']
 
     def ler_juntas_bloqueando(self, timeout=GET_JOINTS_TIMEOUT_SECONDS):
@@ -1051,8 +1123,7 @@ class JanelaPrincipal(QWidget):
             return
         if self._action_running or self.sim_mode or not self._movimento_habilitado:
             return
-        ferramentas = self.modulo('Ferramentas')
-        f = ferramentas.ativa() if ferramentas is not None else None
+        f = self.ferramenta_na_ponta()
         peso = (f'\n\nFerramenta escolhida no IRIS: {f["nome"]} ({f["massa_kg"]:.3f} kg).'
                 if f else '')
         texto = ('O robô vai entrar em drag mode: fica solto para ser guiado com a mão (o '
@@ -1063,8 +1134,8 @@ class JanelaPrincipal(QWidget):
                  '• A segurança continua valendo: se o robô for sair do campo de trabalho ou '
                  'bater na mesa, nas paredes ou no teto, o drag desliga sozinho e o robô '
                  'trava onde está.\n'
-                 '• Dá para gravar pontos no Campo de Trabalho: solte o braço, espere '
-                 '"robô parado" e grave.\n\n'
+                 '• Dá para gravar pontos no Campo de Trabalho (Gerenciamento): solte o '
+                 'braço, espere "robô parado" e grave.\n\n'
                  'O peso configurado no controlador do robô (DobotStudio) precisa ser o da '
                  'ferramenta que está montada, senão o braço pode cair ou subir sozinho.'
                  + peso)

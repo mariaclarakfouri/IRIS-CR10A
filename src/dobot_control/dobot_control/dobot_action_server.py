@@ -12,6 +12,7 @@ do tampo da mesa, em algum momento, o movimento é recusado e nada é enviado ao
 robô. O drag mode (mover com a mão) não passa por aqui.
 """
 import math
+import os
 import signal
 import socket
 import threading
@@ -25,7 +26,9 @@ from rclpy.node import Node
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
 
-from dobot_gui.seguranca import COMPRIMENTO_CELULA_MM, TOLERANCIA_MM, VerificadorCampo
+from dobot_gui.seguranca import (FERRAMENTA_PATH, NOME_EXPERIMENTO, TOLERANCIA_MM,
+                                 VerificadorCampo, ler_ferramenta_na_ponta,
+                                 medidas_da_ferramenta)
 from dobot_interfaces.action import MoveJoint
 from dobot_interfaces.msg import EstadoJuntas
 from dobot_interfaces.srv import GetJoints, JogJoint, SetSpeed
@@ -37,6 +40,7 @@ TOLERANCIA_GRAUS = 0.5  # o robô "chegou" quando todas as juntas estão a menos
 TEMPO_MAXIMO_MOVIMENTO = 180  # desiste de esperar o robô chegar depois disso (s)
 COMMAND_TIMEOUT = 5.0  # segundos esperando a resposta do robô antes de considerar que ele parou de responder
 MODO_DRAG = 6  # RobotMode do controlador Dobot com o drag mode ligado
+MODO_MOVENDO = 7  # RobotMode do controlador Dobot com um movimento em andamento
 # Drag mode vigiado: a cada leitura do estado (~25 por segundo), o robô é conferido
 # na posição atual e na posição prevista daqui a ANTECIPAR_DRAG_S (pela velocidade
 # das juntas), para travar ANTES de passar do campo, não depois.
@@ -74,29 +78,22 @@ class DobotActionServer(Node):
         # MovJ: o SpeedFactor é global e pode ser trocado por fora (tablet,
         # DobotStudio, religar o robô) sem o servidor ficar sabendo.
         self._velocidade_pct = None
+        self._aviso_area = ''      # texto quando o último MovJ foi limitado por uma área
+        # Limite de torque do experimento em andamento: ([6 × N·m ou None], nome) ou
+        # None. Vigiado a cada estado do robô; passou, o movimento é parado.
+        self._torque_limites = None
+        self._motivo_parada = ''     # por que o último movimento foi parado sem o usuário
 
         # Segurança: o campo de trabalho calculado (pontos da aba Campo de
-        # Trabalho). Com a célula de carga na ponta, a ponta dela também é
-        # conferida. Sem o verificador, nenhum movimento é aceito.
-        self.declare_parameter('ponta', 'nada')
-        ponta = str(self.get_parameter('ponta').value).strip().lower()
-        ferramenta_mm = COMPRIMENTO_CELULA_MM if ponta == 'celula' else 0.0
+        # Trabalho), conferido com a ferramenta na ponta (escolhida na aba Campo do
+        # Experimento, em seguranca.FERRAMENTA_PATH): a ponta e o corpo dela também
+        # não podem sair do campo nem bater. Trocou a ferramenta, o verificador é
+        # refeito no próximo movimento. Sem o verificador, nenhum movimento é aceito.
         self._seguranca = None
         self._erro_seguranca = ''
-        try:
-            self._seguranca = VerificadorCampo(ferramenta_mm=ferramenta_mm)
-            campo, erro = self._seguranca.campo()
-            if campo is None:
-                self.get_logger().warn(f'Segurança: {erro}. Movimentos serão recusados.')
-            else:
-                self.get_logger().info(
-                    f'Segurança: campo de trabalho calculado carregado (chão '
-                    f'{campo.chao_z:.0f} mm, topo {campo.teto_z:.0f} mm, mesa '
-                    f'{self._seguranca.mesa_z:.1f} mm; ferramenta {ferramenta_mm:.1f} mm).')
-        except Exception as e:     # sem o verificador, nada se move
-            self._erro_seguranca = str(e) or e.__class__.__name__
-            self.get_logger().error(f'Segurança: verificador não carregou ({self._erro_seguranca}).'
-                                    ' Movimentos serão recusados.')
+        self._marca_ferramenta = None         # (mtime, tamanho) do arquivo da ferramenta
+        self._verificadores_ferramenta = {}   # (comprimento, raio) da ferramenta → verificador
+        self._conferir_ferramenta()
 
         self.dashboard = None
         self.emergency_stop_flag = False
@@ -179,12 +176,55 @@ class DobotActionServer(Node):
         self.get_logger().warn(aviso)
         self.aviso_pub.publish(String(data=aviso))
 
+    def _armar_torque(self, experimento):
+        """Antes de mandar um movimento: liga a vigia do torque com os limites do
+        experimento (se ele tiver), ou desliga."""
+        self._motivo_parada = ''
+        lim = self._seguranca.limites(experimento) if (self._seguranca and experimento) else {}
+        torque = lim.get('torque_nm') or []
+        self._torque_limites = ((list(torque), experimento)
+                                if any(t is not None for t in torque) else None)
+
+    def _vigiar_torque(self, msg):
+        """Com um movimento de experimento em andamento (robô real), se o torque de
+        alguma junta passa do limite escolhido para o experimento, para o
+        movimento (Stop, como o "Parar movimento") e avisa a interface."""
+        armado = self._torque_limites
+        if (armado is None or self.modo == 'sim' or self.dashboard is None
+                or not getattr(msg, 'esforco_disponivel', False)
+                or int(getattr(msg, 'modo_robo', -1)) != MODO_MOVENDO):
+            return
+        limites, experimento = armado
+        for j, (t, lim) in enumerate(zip(msg.torque_nm, limites)):
+            t = float(t)
+            if lim is None or not math.isfinite(t) or abs(t) <= lim:
+                continue
+            self._torque_limites = None
+            nome = NOME_EXPERIMENTO.get(experimento, experimento)
+            aviso = (f'Movimento parado: o torque da J{j + 1} chegou a {abs(t):.0f} N·m, acima '
+                     f'do limite de {lim:.0f} N·m escolhido para o experimento {nome}.')
+            self._parada_geracao += 1
+            self._ultimo_alvo = None
+            self._motivo_parada = aviso
+            for cmd in ('Stop()', 'Continue()'):
+                try:
+                    self._send(cmd, lock_timeout=3.0)
+                except (TimeoutError, socket.error, OSError) as e:
+                    aviso += f' ATENÇÃO: {cmd} falhou ({e}).'
+            self.get_logger().warn(aviso)
+            self.aviso_pub.publish(String(data=aviso))
+            return
+
     def _vigiar_drag(self, msg):
         """A cada estado do robô: com o drag mode ligado, confere a posição atual e
         a prevista; se ela sair do campo (ou bater na mesa, paredes, teto), desliga o
         drag e avisa a interface."""
         self._ultimo_estado = time.monotonic()
+        self._vigiar_torque(msg)
         em_drag = self._arrastando or int(getattr(msg, 'modo_robo', -1)) == MODO_DRAG
+        if em_drag and time.monotonic() - getattr(self, '_ferramenta_conferida', 0.0) > 1.0:
+            self._ferramenta_conferida = time.monotonic()
+            self._conferir_ferramenta()
         if (not em_drag or self.modo == 'sim' or self.dashboard is None
                 or self._seguranca is None or self.emergency_stop_flag):
             self._drag_melhor = None
@@ -226,23 +266,86 @@ class DobotActionServer(Node):
         Recusa: drag mode ligado, ou o caminho do MovJ (da partida até o
         `alvo`) saindo do campo de trabalho calculado em qualquer momento (ou do
         corte do `experimento`, se ele tiver um salvo na aba Campo do Experimento).
-        Devolve (ok, motivo)."""
+        Devolve (ok, motivo, (velocidade máx. %, aceleração máx. %, de onde vem)): se
+        o caminho passa por uma área de velocidade menor (seguranca.AREAS_VELOCIDADE)
+        ou o experimento tem limites escolhidos (aba Campo do Experimento), o
+        movimento vai no máximo com eles (None: sem limite além da barra)."""
+        sem_area = (None, None, '')
         bloqueio = self._bloqueio_arrastar()
         if bloqueio:
-            return False, bloqueio
+            return False, bloqueio, sem_area
+        self._conferir_ferramenta()
         if self._seguranca is None:
             return False, ('NÃO É SEGURO: o verificador do campo de trabalho não carregou '
-                           f'({self._erro_seguranca}). Movimento recusado.')
+                           f'({self._erro_seguranca}). Movimento recusado.'), sem_area
         inicio = self._partida_do_movimento()
         if inicio is None:
             return False, ('Não deu para ler a posição atual do robô, e sem ela não dá para '
-                           'conferir se o caminho é seguro. Movimento recusado.')
+                           'conferir se o caminho é seguro. Movimento recusado.'), sem_area
         try:
             ok, motivo = self._seguranca.verificar(inicio, alvo, experimento)
+            if ok:
+                ok, motivo = self._verificar_com_ferramenta(inicio, alvo, experimento)
+            area = (self._seguranca.limite_do_movimento(inicio, alvo, experimento) if ok
+                    else sem_area)
         except Exception as e:
             ok, motivo = False, f'NÃO É SEGURO: erro ao conferir o caminho ({e}). Recusado.'
+            area = sem_area
         if not ok:
             self.get_logger().warn(f'Movimento recusado para {alvo}: {motivo}')
+        return ok, motivo, area
+
+    def _conferir_ferramenta(self):
+        """Se a ferramenta na ponta mudou (ou na primeira vez), refaz o verificador."""
+        try:
+            st = os.stat(FERRAMENTA_PATH)
+            marca = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            marca = None
+        if marca == self._marca_ferramenta and (self._seguranca is not None
+                                                or self._erro_seguranca):
+            return
+        self._marca_ferramenta = marca
+        f = ler_ferramenta_na_ponta()
+        comprimento, raio = medidas_da_ferramenta(f)
+        try:
+            novo = VerificadorCampo(ferramenta_mm=comprimento, raio_ferramenta_mm=raio)
+            campo, erro = novo.campo()
+        except Exception as e:     # sem o verificador, nada se move
+            self._seguranca = None
+            self._erro_seguranca = str(e) or e.__class__.__name__
+            self.get_logger().error(f'Segurança: verificador não carregou ({self._erro_seguranca}).'
+                                    ' Movimentos serão recusados.')
+            return
+        self._seguranca, self._erro_seguranca = novo, ''
+        if campo is None:
+            self.get_logger().warn(f'Segurança: {erro}. Movimentos serão recusados.')
+        else:
+            self.get_logger().info(
+                f'Segurança: campo de trabalho calculado carregado (chão {campo.chao_z:.0f} mm, '
+                f'topo {campo.teto_z:.0f} mm, mesa {novo.mesa_z:.1f} mm). Ferramenta na ponta: '
+                f'{f["nome"]} ({comprimento:.1f} mm, raio {raio:.0f} mm).')
+
+    def _verificar_com_ferramenta(self, inicio, alvo, experimento):
+        """Se o experimento tem uma ferramenta escolhida (aba Campo do Experimento),
+        o caminho também precisa ser seguro com ela (ponta e corpo da ferramenta),
+        além de com a ferramenta com que o IRIS foi aberto. (ok, motivo)."""
+        f = (self._seguranca.limites(experimento) or {}).get('ferramenta') if experimento else None
+        if not f:
+            return True, ''
+        comprimento, raio = medidas_da_ferramenta(f)
+        base = (self._seguranca.ferramenta_mm, self._seguranca.raio_ferramenta_mm
+                if self._seguranca.ferramenta_mm > 0 else 0.0)
+        if (round(comprimento, 1), round(raio, 1)) == (round(base[0], 1), round(base[1], 1)):
+            return True, ''
+        chave = (round(comprimento, 1), round(raio, 1))
+        v = self._verificadores_ferramenta.get(chave)
+        if v is None:
+            v = VerificadorCampo(ferramenta_mm=comprimento, raio_ferramenta_mm=raio)
+            self._verificadores_ferramenta[chave] = v
+        ok, motivo = v.verificar(inicio, alvo, experimento)
+        if not ok:
+            motivo += f' (Conferido com a ferramenta “{f["nome"]}” deste experimento.)'
         return ok, motivo
 
     def _partida_do_movimento(self):
@@ -530,12 +633,15 @@ class DobotActionServer(Node):
         response.message = f'Velocidade ajustada para {percent}%'
         return response
 
-    def _movj(self, juntas, velocidade=0, aceleracao=0):
+    def _movj(self, juntas, velocidade=0, aceleracao=0, area=(None, None, '')):
         """Reafirma a velocidade (SpeedFactor) e devolve o comando MovJ, com a
         aceleração limitada pela mesma porcentagem (pelo manual, a aceleração do
         MovJ NÃO é reduzida pela velocidade global, só pelo parâmetro `a`).
         `velocidade`/`aceleracao` > 0: só para este movimento (testes de
         estabilidade); nunca passam de VELOCIDADE_MAXIMA_PERMITIDA.
+        `area`: (velocidade máx. %, aceleração máx. %, de onde vem), da área por
+        onde o caminho passa e do experimento: a velocidade e a aceleração nunca
+        passam deles.
         Devolve (comando, None) ou (None, motivo da recusa)."""
         p = int(velocidade) if velocidade and velocidade > 0 else self._velocidade_pct
         if p is None:
@@ -544,6 +650,17 @@ class DobotActionServer(Node):
         p = max(1, min(int(p), VELOCIDADE_MAXIMA_PERMITIDA))
         acel = max(1, min(int(aceleracao), VELOCIDADE_MAXIMA_PERMITIDA)) \
             if aceleracao and aceleracao > 0 else p
+        v_max, a_max, motivo = area
+        nova_p = min(p, int(v_max)) if v_max is not None else p
+        nova_a = min(acel, int(a_max)) if a_max is not None else acel
+        if (nova_p, nova_a) != (p, acel):
+            self.get_logger().info(
+                f'Velocidade {nova_p}% e aceleração {nova_a}% (pedido {p}% e {acel}%): {motivo}.')
+            self._aviso_area = (f' (velocidade {nova_p}% e aceleração {nova_a}%, limitadas: '
+                                f'{motivo})')
+            p, acel = nova_p, nova_a
+        else:
+            self._aviso_area = ''
         res = self._send(f'SpeedFactor({p})', lock_timeout=3.0)
         if not res.startswith('0,'):
             return None, f'Robô não aceitou a velocidade {p}%: {res.strip()}'
@@ -595,6 +712,8 @@ class DobotActionServer(Node):
         habilitado e conectado — não precisa limpar alarme nem reconectar."""
         self._parada_geracao += 1
         self._ultimo_alvo = None
+        self._torque_limites = None
+        self._motivo_parada = ''
 
         if self.dashboard is None:
             response.success = False
@@ -746,7 +865,7 @@ class DobotActionServer(Node):
             return response
 
         alvo = [float(j) for j in request.joints]
-        ok, motivo = self._verificar_movimento(alvo, str(request.experimento or ''))
+        ok, motivo, area = self._verificar_movimento(alvo, str(request.experimento or ''))
         if not ok:
             response.success = False
             response.message = motivo
@@ -754,7 +873,8 @@ class DobotActionServer(Node):
 
         t0 = time.time()
         try:
-            cmd, motivo = self._movj(alvo)
+            self._armar_torque(str(request.experimento or ''))
+            cmd, motivo = self._movj(alvo, area=area)
             if cmd is None:
                 response.success = False
                 response.message = motivo
@@ -769,7 +889,7 @@ class DobotActionServer(Node):
         response.success = res.startswith('0,')
         if response.success:
             self._ultimo_alvo = alvo
-        response.message = (f'MovJ aceito pelo robô em {elapsed_ms:.0f} ms'
+        response.message = (f'MovJ aceito pelo robô em {elapsed_ms:.0f} ms{self._aviso_area}'
                             if response.success else f'Robô recusou: {res.strip()}')
         return response
 
@@ -792,7 +912,7 @@ class DobotActionServer(Node):
         joints = [float(j) for j in goal_handle.request.joints]
 
         feedback_msg = MoveJoint.Feedback()
-        ok, motivo = self._verificar_movimento(
+        ok, motivo, area = self._verificar_movimento(
             joints, str(goal_handle.request.experimento or ''))
         if not ok:
             result.success = False
@@ -814,8 +934,10 @@ class DobotActionServer(Node):
         goal_handle.publish_feedback(feedback_msg)
 
         try:
+            self._armar_torque(str(goal_handle.request.experimento or ''))
             cmd, motivo = self._movj(joints, int(goal_handle.request.velocidade_pct),
-                                     int(goal_handle.request.aceleracao_pct))
+                                     int(goal_handle.request.aceleracao_pct), area)
+            aviso_area = self._aviso_area
             if cmd is None:
                 result.success = False
                 result.message = motivo
@@ -849,7 +971,7 @@ class DobotActionServer(Node):
             return result
         if outcome == 'parado':
             result.success = False
-            result.message = 'Movimento parado pelo usuário.'
+            result.message = self._motivo_parada or 'Movimento parado pelo usuário.'
             goal_handle.abort()
             return result
         if outcome in ('stuck', 'timeout'):
@@ -860,7 +982,7 @@ class DobotActionServer(Node):
             return result
 
         result.success = True
-        result.message = 'Movimento concluído'
+        result.message = 'Movimento concluído' + aviso_area
         goal_handle.succeed()
         return result
 

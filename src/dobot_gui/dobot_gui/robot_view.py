@@ -11,6 +11,7 @@ projeto cr10twin (Martins-Lucaas, Apache-2.0), adaptados de Tk para Qt.
 import bisect
 import math
 import os
+import threading
 import time
 from collections import deque
 
@@ -18,25 +19,30 @@ import numpy as np
 from PyQt5.QtCore import QLineF, QPointF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                          QRadialGradient)
-from PyQt5.QtWidgets import QSizePolicy, QWidget
+from PyQt5.QtWidgets import QApplication, QSizePolicy, QWidget
 
+from . import ferramenta_3d
 from .campo import Campo, CampoDaBase, solido_do_corte
 from .robot3d_render import (Camera, normais_suaves, scene_normais, scene_triangles,
                               shade_and_sort)
-from .robot3d_scene import UrdfSceneError, parse_urdf
+from .robot3d_scene import RobotScene, UrdfSceneError, parse_urdf
 
 JOINT_NAMES = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 # Convenção do projeto cr10twin (kinematics.urdf_to_dobot): só a junta 1 tem
 # o sinal invertido entre o modelo e os ângulos que o robô Dobot reporta.
 DOBOT_TO_URDF_SIGN = [-1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 
-TRIANGLE_BUDGET = 30000      # parado: malha detalhada (~13 mil triângulos; um quadro só)
+# O braço e a célula usam malhas já simplificadas por quádricas (meshes/*_3d.stl e
+# *_3d_leve.stl, ver _malhas_3d): ~15 mil triângulos parado e ~4 mil andando. Os
+# orçamentos abaixo valem para o que não tem malha pronta (ferramentas cadastradas).
+TRIANGLE_BUDGET = 30000      # parado: malha detalhada (um quadro só)
 # Movimento liso: enquanto o robô se mexe, o desenho usa um modelo mais leve
 # (bem menos triângulos, quase igual com o robô andando) e a posição é interpolada
 # entre as leituras, mostrada com um pequeno atraso para sempre haver uma leitura
 # depois do instante desenhado. Parado, volta ao modelo detalhado.
 TRIANGLE_BUDGET_LEVE = 2500
-QUADRO_MS = 16                # até ~60 quadros por segundo enquanto se move
+# Até ~50 quadros por segundo enquanto se move (sobra tempo para o resto da interface).
+QUADRO_MS = 20
 ATRASO_S = 0.06               # o desenho fica este tempo atrás da última leitura
 FIM_ZOOM_MS = 400             # zoom parado este tempo: volta ao modelo detalhado
 ZOOM_POR_DENTE = 0.88         # cada dente da roda: distância da câmera × isto
@@ -51,6 +57,13 @@ CAMPO_PONTO_BASE = QColor(250, 204, 21)
 CAMPO_PONTO_TETO = QColor(244, 114, 182)
 GROUND_Z = -0.03  # o modelo tem a base 3 cm acima do chão (world_joint)
 
+# Pegar a ponta: clicar a até isto (px) do punho/flange/ferramenta, ou numa peça
+# destas juntas (J4, J5, J6 e a ferramenta), arrasta a ponta.
+RAIO_PEGAR_PONTA_PX = 45
+JUNTAS_DA_PONTA = (3, 4, 5)
+# Arrasto da ponta: cada passo da cinemática inversa anda no máximo isto (m) e é
+# conferido no campo; um movimento rápido do mouse vira vários passos.
+PASSO_PONTA_M = 0.03
 # Alvo: arrastar 1 px gira a junta escolhida tanto (Shift: ajuste fino).
 GRAUS_POR_PX = 0.5
 GRAUS_POR_PX_FINO = 0.1
@@ -62,11 +75,6 @@ CORES_ALVO = {'ok': (44, 160, 44), 'ruim': (214, 39, 40), 'conferindo': (240, 17
 JUNTA_DA_PECA = {'Link1': 0, 'Link2': 1, 'Link3': 2, 'Link4': 3, 'Link5': 4, 'Link6': 5,
                  'sensor_s02': 5, 'ft_flange_link': 5, 'load_cell_link': 5,
                  'coupler_tool_link': 5, 'tool_tip_link': 5}
-# Peças da célula de carga no modelo do gêmeo (cr10_robot_com_celula.xacro).
-PECAS_CELULA = ('ft_flange_link', 'load_cell_link', 'coupler_tool_link', 'tool_tip_link')
-JUNTAS_CELULA = ('ft_flange_attach', 'load_cell_attach', 'coupler_tool_attach',
-                 'tool_tip_attach')
-_URDF_CELULA = None
 
 BACKGROUND = QColor('#0f172a')
 FUNDO_CENTRO = QColor('#1b2740')     # degradê do fundo: mais claro atrás do robô
@@ -112,52 +120,37 @@ def _urdf_sensor(medidas_mm):
 '''
 
 
-def _urdf_celula():
-    """A célula de carga com a ponteira, tirada do modelo do gêmeo (as mesmas
-    malhas do Gazebo), só com as partes visíveis. '' se não der para ler."""
-    global _URDF_CELULA
-    if _URDF_CELULA is not None:
-        return _URDF_CELULA
-    try:
-        import xml.etree.ElementTree as ET
-
-        import xacro
-        from ament_index_python.packages import get_package_share_directory
-        caminho = os.path.join(get_package_share_directory('dobot_twin'), 'urdf',
-                               'cr10_robot_com_celula.xacro')
-        raiz = ET.fromstring(xacro.process_file(caminho).toxml())
-        partes = []
-        for mat in raiz.findall('material'):
-            partes.append(ET.tostring(mat, encoding='unicode'))
-        for link in raiz.findall('link'):
-            if link.get('name') in PECAS_CELULA:
-                for tag in ('collision', 'inertial'):
-                    for el in link.findall(tag):
-                        link.remove(el)
-                partes.append(ET.tostring(link, encoding='unicode'))
-        for junta in raiz.findall('joint'):
-            if junta.get('name') in JUNTAS_CELULA:
-                partes.append(ET.tostring(junta, encoding='unicode'))
-        _URDF_CELULA = '\n'.join(partes)
-    except Exception:
-        _URDF_CELULA = ''
-    return _URDF_CELULA
+def _malhas_3d(text, data, leve):
+    """Troca as malhas do braço pelas já simplificadas para o Robô 3D (X_3d.stl
+    parado, X_3d_leve.stl andando), quando existem: ficam bem mais fiéis que as
+    simplificadas na hora (ver robot3d_scene.malha_pronta)."""
+    def trocar(m):
+        caminho = m.group(1)
+        base = caminho.rsplit('.', 1)[0] + ('_3d_leve.stl' if leve else '_3d.stl')
+        if os.path.exists(os.path.join(data, base)):
+            return f'filename="{base}"'
+        return m.group(0)
+    import re
+    return re.sub(r'filename="(meshes/[^"]+\.STL)"', trocar, text)
 
 
 def load_robot_scene(budget=TRIANGLE_BUDGET, ferramenta=None):
-    """Lê o URDF do CR10 e carrega as malhas, com o que está no flange:
-    'celula' (a célula de carga com a ponteira, do modelo do gêmeo), as medidas
-    (mm) de uma caixa, como a do sensor inercial S02, ou None (nada).
+    """Lê o URDF do CR10 e carrega as malhas, com o que está no flange: uma
+    ferramenta (dicionário da aba Ferramentas, desenhada por ferramenta_3d), as
+    medidas (mm) de uma caixa, como a do sensor inercial S02, ou None (nada).
     Levanta UrdfSceneError se falhar."""
     data = _data_dir()
     with open(os.path.join(data, 'cr10.urdf'), 'r', encoding='utf-8') as f:
         text = f.read()
+    text = _malhas_3d(text, data, leve=budget <= TRIANGLE_BUDGET_LEVE)
     text = text.replace('filename="meshes/', f'filename="{data}/meshes/')
-    extra = ''
-    if ferramenta == 'celula':
-        extra = _urdf_celula()
-    elif ferramenta:
-        extra = _urdf_sensor(ferramenta)
+    if isinstance(ferramenta, dict):
+        # O braço é montado uma vez só (e guardado); a ferramenta, à parte, e as duas
+        # se juntam: trocar de ferramenta não remonta o braço.
+        robo = _cena_com_cache(text, budget)
+        pecas = ferramenta_3d.urdf(ferramenta, leve=budget <= TRIANGLE_BUDGET_LEVE)
+        return _com_ferramenta(robo, pecas, budget) if pecas else robo
+    extra = _urdf_sensor(ferramenta) if ferramenta else ''
     if extra:
         fim = text.rindex('</robot>')
         text = text[:fim] + extra + text[fim:]
@@ -172,9 +165,55 @@ VERSAO_CACHE_3D = 2          # 2: guarda também as normais suaves (o "liso")
 # Cenas já carregadas neste processo: os vários robôs 3D da interface usam a mesma
 # (só leitura), em vez de cada um carregar e preparar a sua.
 _CENAS = {}
+# Os robôs 3D montam a cena em segundo plano (trocar a ferramenta não trava a tela):
+# um de cada vez, e os outros pegam a já montada.
+_TRAVA_CENAS = threading.Lock()
+
+
+def preaquecer(ferramentas):
+    """Monta em segundo plano as cenas destas ferramentas (as duas resoluções), para a
+    primeira troca para elas já sair pronta."""
+    def correr():
+        for f in ferramentas:
+            for budget in (TRIANGLE_BUDGET, TRIANGLE_BUDGET_LEVE):
+                try:
+                    load_robot_scene(budget=budget, ferramenta=f)
+                except Exception:       # noqa: BLE001 — sem a cena, monta na hora da troca
+                    pass
+                time.sleep(0.05)        # deixa a tela respirar entre uma e outra
+    threading.Thread(target=correr, daemon=True, name='preaquecer-3d').start()
+
+
+FRACAO_FERRAMENTA = 0.15     # parte do orçamento de triângulos para a ferramenta
+
+
+def _com_ferramenta(robo, pecas_urdf, budget):
+    """A cena do braço com as peças da ferramenta presas ao Link6."""
+    chave = ('ferramenta', id(robo), pecas_urdf, budget)
+    with _TRAVA_CENAS:
+        if chave in _CENAS:
+            return _CENAS[chave]
+        texto = f'<robot name="ferramenta"><link name="Link6"/>{pecas_urdf}</robot>'
+        # Guardada em ~/.cache como o braço: simplificar as malhas da ferramenta levava
+        # ~0,2 s por robô 3D a cada abertura.
+        ferr = _cena_com_cache_sem_trava(texto, max(1, int(budget * FRACAO_FERRAMENTA)))
+        cena = RobotScene(joints=robo.joints + ferr.joints, parts=robo.parts + ferr.parts,
+                          link_names=robo.link_names + [n for n in ferr.link_names
+                                                        if n != 'Link6'],
+                          root=robo.root,
+                          missing_meshes=robo.missing_meshes + ferr.missing_meshes).flatten()
+        # As normais do braço já estão prontas (o mais demorado): só as da ferramenta.
+        cena._normais_cantos = np.concatenate([normais_suaves(robo), normais_suaves(ferr)])
+        _CENAS[chave] = cena
+        return cena
 
 
 def _cena_com_cache(text, budget):
+    with _TRAVA_CENAS:
+        return _cena_com_cache_sem_trava(text, budget)
+
+
+def _cena_com_cache_sem_trava(text, budget):
     import hashlib
     import pickle
     import re
@@ -229,6 +268,7 @@ class RobotView(QWidget):
     Com o alvo editável: esquerdo sobre o alvo escolhe a junta e arrastar a gira."""
 
     ao_mudar_alvo = pyqtSignal(object)        # lista de 6 ângulos (graus)
+    _cena_pronta = pyqtSignal(object, object, object, object)   # chave, cena, leve, erro
 
     def __init__(self, parent=None, ferramenta=None):
         super().__init__(parent)
@@ -252,6 +292,12 @@ class RobotView(QWidget):
         self._alvo_tris = None
         self._junta_escolhida = None      # junta sendo arrastada (0..5)
         self._limites = (-180.0, 180.0)
+        # Limite de cada junta (graus, simétrico), além de _limites: o robô-alvo não
+        # passa de onde o robô de verdade vai (ex.: J3 ±160°). None = só _limites.
+        self.limites_por_junta = None
+        self._arrasto_ponta = None       # arrastando a ponta do alvo (cinemática inversa)
+        self.aceitar_alvo = None         # função q -> bool: até onde o alvo pode ir
+        self.ao_pegar_ponta = None       # função () -> bool: pegou a ponta sem alvo
         self._desenho = None              # (uv, dono) do último quadro, para o clique
         # Leituras (instante, ângulos) para a interpolação e o modelo em uso.
         self._amostras = deque(maxlen=64)
@@ -266,6 +312,14 @@ class RobotView(QWidget):
         self._fim_zoom.setInterval(FIM_ZOOM_MS)
         self._fim_zoom.timeout.connect(self._soltar_camera)
         self._dist_alvo = None                       # zoom deslizando até esta distância
+        # Arrastar o robô-alvo: os movimentos do mouse que chegam enquanto um passo
+        # é calculado se somam e viram UM passo (_aplicar_arrasto), em vez de uma
+        # cinemática inversa por pixel, que acumulava atraso.
+        self._arrasto_pendente = [0, 0]
+        self._timer_arrasto = QTimer(self)
+        self._timer_arrasto.setSingleShot(True)
+        self._timer_arrasto.setInterval(0)
+        self._timer_arrasto.timeout.connect(self._aplicar_arrasto)
         self._anim_zoom = QTimer(self)
         self._anim_zoom.setInterval(QUADRO_MS)
         self._anim_zoom.timeout.connect(self._passo_zoom)
@@ -276,11 +330,46 @@ class RobotView(QWidget):
         self.scene = None
         self._cena_leve = None
         self._cena = None                 # a que está desenhada agora (detalhada ou leve)
+        self._chave_ferramenta = object()
+        self._cena_pronta.connect(self._aplicar_cena)
         self.definir_sensor(ferramenta)
 
+    def definir_ferramenta(self, ferramenta):
+        """Põe no flange a ferramenta (dicionário) ou nada (None). Só recarrega o
+        modelo se o desenho dela mudou."""
+        chave = ferramenta_3d.chave(ferramenta)
+        if chave == self._chave_ferramenta:
+            return
+        # Monta a cena nova em segundo plano; até ela ficar pronta, fica a antiga.
+        self._chave_ferramenta = chave
+
+        def correr():
+            try:
+                cena = load_robot_scene(ferramenta=ferramenta)
+                leve = load_robot_scene(budget=TRIANGLE_BUDGET_LEVE, ferramenta=ferramenta)
+                erro = None
+            except (UrdfSceneError, OSError) as e:
+                cena = leve = None
+                erro = f'Não foi possível carregar o modelo 3D: {e}'
+            self._cena_pronta.emit(chave, cena, leve, erro)
+        threading.Thread(target=correr, daemon=True, name='cena-3d').start()
+
+    def _aplicar_cena(self, chave, cena, leve, erro):
+        if chave != self._chave_ferramenta:      # já pediram outra ferramenta depois
+            return
+        self.scene, self._cena_leve, self._error = cena, leve, erro
+        if self.isVisible():
+            self._rebuild()
+            self.update()
+        else:                       # aba escondida: redesenha quando aparecer
+            self._redesenhar_ao_mostrar = True
+
     def definir_sensor(self, ferramenta):
-        """Recarrega o modelo com o que está no flange: 'celula', as medidas (mm)
-        de uma caixa (sensor S02) ou None (nada)."""
+        """Recarrega o modelo com o que está no flange: uma ferramenta (dicionário),
+        as medidas (mm) de uma caixa (sensor S02) ou None (nada)."""
+        self._chave_ferramenta = (ferramenta_3d.chave(ferramenta)
+                                  if isinstance(ferramenta, dict) or ferramenta is None
+                                  else ('caixa', tuple(ferramenta)))
         try:
             self.scene = load_robot_scene(ferramenta=ferramenta)
             self._cena_leve = load_robot_scene(budget=TRIANGLE_BUDGET_LEVE, ferramenta=ferramenta)
@@ -334,6 +423,10 @@ class RobotView(QWidget):
 
     def showEvent(self, evento):
         super().showEvent(evento)
+        if getattr(self, '_redesenhar_ao_mostrar', False):
+            self._redesenhar_ao_mostrar = False
+            self._rebuild()
+            self.update()
         if self._amostras:
             self._timer.start()
 
@@ -357,6 +450,110 @@ class RobotView(QWidget):
         self._rebuild()
         self.update()
 
+    def _perto_da_ponta(self, x, y):
+        """True se (x, y) na tela está a até RAIO_PEGAR_PONTA_PX da ponta do robô-alvo
+        (ou do robô, sem alvo): do punho até um pouco além do flange."""
+        q = self.alvo_deg if self.alvo_deg is not None else self.q_deg
+        if self.scene is None or q is None:
+            return False
+        try:
+            T = self.scene.link_transforms(dobot_deg_to_joint_values(q))
+        except Exception:       # noqa: BLE001
+            return False
+        flange = T.get('Link6')
+        if flange is None:
+            return False
+        o, z = flange[:3, 3], flange[:3, 2]
+        pts = np.array([o + z * d for d in np.linspace(-0.12, 0.15, 10)])
+        uv, prof = self.camera.project(pts, self.width(), self.height())
+        uv = uv[prof > self.camera.near]
+        if not len(uv):
+            return False
+        return float(np.min(np.hypot(uv[:, 0] - x, uv[:, 1] - y))) <= RAIO_PEGAR_PONTA_PX
+
+    def _comecar_arrasto_ponta(self):
+        """Guarda a orientação da ponta (ela não muda durante o arrasto) e a
+        distância da câmera até ela (o mouse anda num plano paralelo à tela ali)."""
+        from . import cinematica
+        from .seguranca import modelo_robo
+        modelo = modelo_robo()
+        T = cinematica.flange(modelo, self.alvo_deg)
+        _r, _u, f = self.camera.basis()
+        profundidade = float((T[:3, 3] - self.camera.eye()) @ f)
+        if profundidade <= self.camera.near:
+            return None
+        return {'modelo': modelo, 'R': T[:3, :3].copy(), 'profundidade': profundidade}
+
+    def _mover_ponta(self, dx, dy):
+        """Arrasto do mouse (px) -> a ponta anda no plano da tela; o braço acompanha.
+        Com `aceitar_alvo`, só vai até onde ela deixa (anda menos, se precisar)."""
+        a = self._arrasto_ponta
+        fino = 0.25 if QApplication.keyboardModifiers() & Qt.ShiftModifier else 1.0
+        delta = self.camera.unproject_delta(dx * fino, dy * fino, a['profundidade'],
+                                            self.height())
+        # Passo grande (mouse rápido): em pedaços de até PASSO_PONTA_M, cada um
+        # conferido, e para no primeiro que sairia do campo.
+        pedacos = max(1, int(np.ceil(np.linalg.norm(delta) / PASSO_PONTA_M)))
+        aceitar = getattr(self, 'aceitar_alvo', None)
+        q_ini = list(self.alvo_deg)
+        for _ in range(pedacos):
+            q = self._passo_ponta(a, delta / pedacos, aceitar)
+            if q is None:
+                break
+            self.alvo_deg = q
+        if max(abs(x - y) for x, y in zip(self.alvo_deg, q_ini)) < 0.01:
+            return
+        self._rebuild_alvo()
+        self.update()
+        self.ao_mudar_alvo.emit(list(self.alvo_deg))
+
+    def _passo_ponta(self, a, delta, aceitar):
+        """Um passo da ponta; se sairia do campo, anda só uma parte dele (no meio
+        do caminho entre os ângulos de agora e os do passo inteiro: sem refazer a
+        cinemática inversa, que é a conta cara). None = parado."""
+        from . import cinematica
+        agora = cinematica.flange(a['modelo'], self.alvo_deg)[:3, 3]
+        q, _erro = cinematica.resolver(a['modelo'], self.alvo_deg, agora + delta, a['R'],
+                                       self._limites_arrays())
+        q0 = np.asarray(self.alvo_deg, float)
+        q = np.asarray(q, float)
+        for fracao in (1.0, 0.5, 0.25):
+            qf = [round(float(v), 2) for v in q0 + (q - q0) * fracao]
+            if max(abs(x - y) for x, y in zip(qf, self.alvo_deg)) < 0.01:
+                return None
+            if aceitar is None or aceitar(qf):
+                return qf
+        return None
+
+    def _limites_arrays(self):
+        """(mínimo (6,), máximo (6,)) em graus para o robô-alvo."""
+        baixo = np.full(6, self._limites[0])
+        alto = np.full(6, self._limites[1])
+        if self.limites_por_junta is not None:
+            lim = np.asarray(self.limites_por_junta, float)
+            baixo, alto = np.maximum(baixo, -lim), np.minimum(alto, lim)
+        return baixo, alto
+
+    def _ate_onde_pode(self, j, novo):
+        """Com `aceitar_alvo` (função q -> bool), o alvo só vai até onde ela deixa:
+        se o passo inteiro não pode, procura o mais longe possível no caminho."""
+        aceitar = getattr(self, 'aceitar_alvo', None)
+        if aceitar is None:
+            return novo
+        q = list(self.alvo_deg)
+        q[j] = novo
+        if aceitar(q):
+            return novo
+        ok, ruim = self.alvo_deg[j], novo
+        for _ in range(6):
+            meio = (ok + ruim) / 2
+            q[j] = meio
+            if aceitar(q):
+                ok = meio
+            else:
+                ruim = meio
+        return round(ok, 1) if abs(ok - self.alvo_deg[j]) >= 0.1 else self.alvo_deg[j]
+
     def definir_estado_alvo(self, estado):
         """'ok' (verde), 'ruim' (vermelho), 'conferindo' (amarelo) ou 'ponto' (azul)."""
         if estado != self._alvo_estado:
@@ -370,6 +567,7 @@ class RobotView(QWidget):
         self._mesa_z = None if z_mm is None else float(z_mm) / 1000.0
         if getattr(self, '_world_tris', None) is not None:
             self._calcular_sombra()
+        self._sujo = True
         self.update()
 
     def _altura_sombra(self):
@@ -554,9 +752,19 @@ class RobotView(QWidget):
         cena = self._cena_leve if self._leve and self._cena_leve is not None else self.scene
         self._cena = cena
         transforms = cena.link_transforms(dobot_deg_to_joint_values(self.q_deg))
+        self._transforms = transforms
         self._world_tris, self._colors = scene_triangles(cena, transforms)
+        self._versao_robo = getattr(self, '_versao_robo', 0) + 1
         self._world_normais = scene_normais(cena, transforms)
         self._calcular_sombra()
+        self._rebuild_alvo()
+
+    def _rebuild_alvo(self):
+        """Só o robô-alvo (o robô de verdade e a sombra ficam como estão)."""
+        cena = getattr(self, '_cena', None)
+        if cena is None:
+            return
+        transforms = self._transforms
         self._alvo_tris = self._alvo_cores = self._alvo_igual = None
         if self.alvo_deg is not None:
             t_alvo = cena.link_transforms(dobot_deg_to_joint_values(self.alvo_deg))
@@ -605,24 +813,71 @@ class RobotView(QWidget):
 
     def _desenhar(self, painter):
         w, h = self.width(), self.height()
-        fundo = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.75)
-        fundo.setColorAt(0.0, FUNDO_CENTRO)
-        fundo.setColorAt(1.0, BACKGROUND)
-        painter.fillRect(self.rect(), fundo)
-
         if self._error:
+            fundo = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.75)
+            fundo.setColorAt(0.0, FUNDO_CENTRO)
+            fundo.setColorAt(1.0, BACKGROUND)
+            painter.fillRect(self.rect(), fundo)
             painter.setPen(TEXT_COLOR)
             painter.drawText(self.rect().adjusted(16, 16, -16, -16),
                              Qt.AlignCenter | Qt.TextWordWrap, self._error)
             return
 
-        self._draw_ground(painter, w, h)
-        self._draw_mesa(painter, w, h)
-        self._draw_sombra(painter, w, h)
-        self._camada(painter, w, h, 'faces')        # campo e corte atrás do robô
-        self._draw_robot(painter, w, h)
+        if self._alvo_tris is not None:
+            # Com robô-alvo: o resto (fundo, sombra, campo e o robô de verdade) fica
+            # numa imagem pronta enquanto não muda; arrastando o alvo, a cada
+            # quadro só ele é desenhado de novo.
+            self._draw_parado(painter, w, h)
+            self._draw_alvo(painter, w, h)
+        else:
+            self._draw_fundo(painter, w, h)
+            self._draw_sombra(painter, w, h)
+            self._camada(painter, w, h, 'faces')    # campo e corte atrás do robô
+            self._draw_robot(painter, w, h)
         self._camada(painter, w, h, 'linhas')       # e as linhas por cima
         self._draw_hud(painter, w, h)
+
+    def _draw_parado(self, painter, w, h):
+        cam = self.camera
+        chave = (w, h, cam.az, cam.el, cam.dist, *np.asarray(cam.target).tolist(),
+                 getattr(self, '_mesa_z', None), self._versao_robo,
+                 id(self._campo), id(getattr(self, '_corte', None)),
+                 self._camera_mexendo or self._anim_zoom.isActive())
+        item = getattr(self, '_parado_guardado', None)
+        if item is None or item[0] != chave:
+            dpr = self.devicePixelRatioF()
+            img = QPixmap(round(w * dpr), round(h * dpr))
+            img.setDevicePixelRatio(dpr)
+            p = QPainter(img)
+            self._draw_fundo(p, w, h)
+            self._draw_sombra(p, w, h)
+            self._camada(p, w, h, 'faces')
+            self._draw_robot(p, w, h, alvo=False)
+            p.end()
+            item = self._parado_guardado = (chave, img)
+        painter.drawPixmap(0, 0, item[1])
+
+    def _draw_fundo(self, painter, w, h):
+        """Fundo, chão, alcance e mesa numa imagem guardada: só mudam com a câmera,
+        o tamanho ou a mesa. Com o robô andando, é colada pronta a cada quadro."""
+        cam = self.camera
+        chave = (w, h, cam.az, cam.el, cam.dist, *np.asarray(cam.target).tolist(),
+                 getattr(self, '_mesa_z', None))
+        item = getattr(self, '_fundo_guardado', None)
+        if item is None or item[0] != chave:
+            dpr = self.devicePixelRatioF()
+            img = QPixmap(round(w * dpr), round(h * dpr))
+            img.setDevicePixelRatio(dpr)
+            p = QPainter(img)
+            fundo = QRadialGradient(w * 0.5, h * 0.42, max(w, h) * 0.75)
+            fundo.setColorAt(0.0, FUNDO_CENTRO)
+            fundo.setColorAt(1.0, BACKGROUND)
+            p.fillRect(0, 0, w, h, fundo)
+            self._draw_ground(p, w, h)
+            self._draw_mesa(p, w, h)
+            p.end()
+            item = self._fundo_guardado = (chave, img)
+        painter.drawPixmap(0, 0, item[1])
 
     def _camada(self, painter, w, h, parte):
         """Campo e corte numa imagem guardada: eles só mudam com a câmera, o
@@ -680,25 +935,41 @@ class RobotView(QWidget):
 
     def _calcular_sombra(self):
         """Sombra do robô no chão (luz de cima): o contorno de cada peça vista de
-        cima (envoltória convexa), na altura do chão. Calculada uma vez por pose."""
+        cima (envoltória convexa), na altura do chão. Calculada uma vez por pose,
+        a partir de poucos pontos por peça (os da casca 3D, guardados na cena)."""
         self._sombra = []
-        tris = self._world_tris
-        if tris is None or not len(tris):
+        cena = getattr(self, '_cena', None)
+        transforms = getattr(self, '_transforms', None)
+        if cena is None or transforms is None or getattr(cena, 'flat_tris', None) is None:
             return
         try:
             from scipy.spatial import ConvexHull
         except ImportError:
             return
-        pecas = self._cena.flat_part
-        for i in np.unique(pecas):
-            xy = tris[pecas == i].reshape(-1, 3)[::3, :2]
+        cascas = getattr(cena, '_cascas_sombra', None)
+        if cascas is None:
+            cascas = []
+            for i, link in enumerate(cena.part_links):
+                pts = cena.flat_tris[cena.flat_part == i].reshape(-1, 3)
+                if len(pts) >= 4:
+                    try:
+                        pts = pts[ConvexHull(pts).vertices]
+                    except Exception:       # noqa: BLE001 — peça chata: usa todos
+                        pass
+                cascas.append((link, pts))
+            cena._cascas_sombra = cascas
+        z = self._altura_sombra()
+        eye4 = np.eye(4)
+        for link, pts in cascas:
+            T = transforms.get(link, eye4)
+            xy = (pts @ T[:3, :3].T + T[:3, 3])[:, :2]
             if len(xy) < 3:
                 continue
             try:
                 casca = xy[ConvexHull(xy).vertices]
-            except Exception:
+            except Exception:       # noqa: BLE001
                 continue
-            self._sombra.append(np.c_[casca, np.full(len(casca), self._altura_sombra())])
+            self._sombra.append(np.c_[casca, np.full(len(casca), z)])
 
     def _draw_sombra(self, painter, w, h):
         if not getattr(self, '_sombra', None):
@@ -725,7 +996,7 @@ class RobotView(QWidget):
                                              Qt.RoundJoin))
         painter.fillPath(caminho, SOMBRA)
 
-    def _draw_robot(self, painter, w, h):
+    def _draw_robot(self, painter, w, h, alvo=True):
         self._desenho = None
         if self._world_tris is None or self._world_tris.shape[0] == 0:
             return
@@ -734,15 +1005,21 @@ class RobotView(QWidget):
         uv, rgb = shade_and_sort(self._world_tris, self._colors, self.camera, w, h,
                                  normais_cantos=self._world_normais)
         self._pintar(painter, uv, _cores_rgba(rgb))
+        if alvo:
+            self._draw_alvo(painter, w, h)
+
+    def _draw_alvo(self, painter, w, h):
         if self._alvo_tris is None:
             return
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
         # O alvo vem numa camada por cima (translúcido, como em programas de CAD):
         # ordenado junto com o robô, os dois desenhos se misturariam onde encostam.
         uv, rgb, idx = shade_and_sort(self._alvo_tris, self._alvo_cores, self.camera, w, h,
                                       com_indices=True, normais_cantos=self._alvo_normais)
         pecas = self._cena.flat_part[idx]
         # Dono de cada triângulo: a junta que move a peça (-1 = base, não mexe).
-        junta_da_peca = np.array([JUNTA_DA_PECA.get(n, -1) for n in self._cena.part_links],
+        junta_da_peca = np.array([JUNTA_DA_PECA.get(n, 5 if n.startswith('ferramenta_') else -1) for n in self._cena.part_links],
                                  dtype=np.int64)
         dono = junta_da_peca[pecas]
         self._desenho = (uv, dono, np.ones(len(idx), dtype=bool))
@@ -790,13 +1067,17 @@ class RobotView(QWidget):
         painter.setPen(TEXT_COLOR)
         if self._caption:
             painter.drawText(14, 22, self._caption)
-        if self._alvo_editavel and self._junta_escolhida is not None:
+        if self._arrasto_ponta is not None:
+            painter.drawText(14, 42, 'Ponta do alvo: arraste para levar a ponta (o braço '
+                                     'acompanha; Shift = ajuste fino, Ctrl = girar só a J6)')
+        elif self._alvo_editavel and self._junta_escolhida is not None:
             j = self._junta_escolhida
             painter.drawText(14, 42, f'J{j + 1} do alvo: {self.alvo_deg[j]:.1f}°  '
                                      '(arraste para os lados; Shift = ajuste fino)')
         dica = 'Arraste: girar   ·   Roda: zoom   ·   Botão direito: mover'
         if self._alvo_editavel:
-            dica = 'Arraste uma peça do alvo: gira a junta dela   ·   ' + dica
+            dica = ('Arraste a ponta do alvo: move a ponta   ·   outra peça: gira a junta dela'
+                    '   ·   ' + dica)
         painter.drawText(14, h - 12, dica)
 
     # --- mouse ---
@@ -805,12 +1086,29 @@ class RobotView(QWidget):
         self._last_mouse = event.pos()
         self._drag_button = event.button()
         self._junta_escolhida = None
-        if self._alvo_editavel and event.button() == Qt.LeftButton:
+        self._arrasto_ponta = None
+        if event.button() != Qt.LeftButton:
+            return
+        ctrl = bool(event.modifiers() & Qt.ControlModifier)
+        perto = self._perto_da_ponta(event.x(), event.y())
+        # Sem robô-alvo: pegar na ponta do robô liga o arrasto (quem usa decide, por
+        # ao_pegar_ponta; no Robô 3D, liga o "Simular torque").
+        if (not self._alvo_editavel and perto and not ctrl
+                and callable(self.ao_pegar_ponta) and self.ao_pegar_ponta()):
+            perto = self._alvo_editavel
+        if self._alvo_editavel:
             self._junta_escolhida = self._junta_no_ponto(event.x(), event.y())
+            # Na ponta (punho, flange ou ferramenta, ou perto dela): arrasta a ponta e o
+            # braço acompanha (cinemática inversa). Com Ctrl, gira só a junta da peça.
+            if not ctrl and (perto or self._junta_escolhida in JUNTAS_DA_PONTA):
+                self._junta_escolhida = 5
+                self._arrasto_ponta = self._comecar_arrasto_ponta()
             self.update()
 
     def mouseReleaseEvent(self, _event):
+        self._aplicar_arrasto()             # o que faltou do último movimento
         self._drag_button = None
+        self._arrasto_ponta = None
         if self._junta_escolhida is not None:
             self._junta_escolhida = None
             self.update()
@@ -829,17 +1127,15 @@ class RobotView(QWidget):
         dx = event.x() - self._last_mouse.x()
         dy = event.y() - self._last_mouse.y()
         self._last_mouse = event.pos()
-        if self._junta_escolhida is not None:
-            # Gira só o ALVO (nada vai para o robô daqui).
-            fino = bool(event.modifiers() & Qt.ShiftModifier)
-            j = self._junta_escolhida
+        if self._arrasto_ponta is not None or self._junta_escolhida is not None:
+            # Robô-alvo: soma o movimento e calcula um passo só quando a interface
+            # estiver livre (nada vai para o robô daqui).
             self._camera_leve()                      # arrastando o alvo: modelo leve
-            novo = self.alvo_deg[j] + dx * (GRAUS_POR_PX_FINO if fino else GRAUS_POR_PX)
-            novo = round(min(self._limites[1], max(self._limites[0], novo)), 1)
-            if novo != self.alvo_deg[j]:
-                self.alvo_deg[j] = novo
-                self._rebuild()
-                self.ao_mudar_alvo.emit(list(self.alvo_deg))
+            self._arrasto_pendente[0] += dx
+            self._arrasto_pendente[1] += dy
+            if not self._timer_arrasto.isActive():
+                self._timer_arrasto.start()
+            return
         elif self._drag_button == Qt.LeftButton:
             self._camera_leve()
             self.camera.orbit(-dx * 0.008, dy * 0.008)
@@ -847,6 +1143,27 @@ class RobotView(QWidget):
             self._camera_leve()
             self.camera.pan(dx, dy, self.height())
         self.update()
+
+    def _aplicar_arrasto(self):
+        dx, dy = self._arrasto_pendente
+        self._arrasto_pendente = [0, 0]
+        self._timer_arrasto.stop()
+        if not dx and not dy or self.alvo_deg is None:
+            return
+        if self._arrasto_ponta is not None:
+            self._mover_ponta(dx, dy)
+        elif self._junta_escolhida is not None:
+            fino = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+            j = self._junta_escolhida
+            novo = self.alvo_deg[j] + dx * (GRAUS_POR_PX_FINO if fino else GRAUS_POR_PX)
+            baixo, alto = self._limites_arrays()
+            novo = round(min(alto[j], max(baixo[j], novo)), 1)
+            novo = self._ate_onde_pode(j, novo)
+            if novo != self.alvo_deg[j]:
+                self.alvo_deg[j] = novo
+                self._rebuild_alvo()
+                self.update()
+                self.ao_mudar_alvo.emit(list(self.alvo_deg))
 
     def wheelEvent(self, event):
         """Rodinha em cima do 3D: zoom. O evento fica aqui (aceito), senão o Qt o

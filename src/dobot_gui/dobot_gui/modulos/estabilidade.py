@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QComboBox, QGridLayout, QHBoxLay
 
 from ..constantes import JOINT_NAMES, SETTINGS_PATH, VELOCIDADE_MAXIMA_PERMITIDA
 from ..esforco import posicoes_sugeridas
-from ..seguranca import COMPRIMENTO_CELULA_MM, VerificadorCampo, ler_pontos
+from ..seguranca import NOME_CELULA, VerificadorCampo, ler_pontos, medidas_da_ferramenta
 from ..tema import COR
 from ..widgets import Cartao, com_icone, rotulo
 from .base import Modulo
@@ -223,6 +223,7 @@ class Estabilidade(Modulo):
     ida_terminou = pyqtSignal(bool, str)
     sugestoes_prontas = pyqtSignal(object)
     sugestoes_progresso = pyqtSignal(int, int)
+    cabe_pronto = pyqtSignal(object, object, int)     # chave, {lado: amplitude} ou None, geração
 
     def construir(self):
         self.posicoes = ler_calibracao()
@@ -247,6 +248,12 @@ class Estabilidade(Modulo):
         self._amostras = []
         self._teste_atual = None
         self._verificador = None
+        # Até onde o vaivém cabe em cada posição: conta pesada (~1 s por posição), feita em
+        # segundo plano e só com a aba aberta (não atrasa a abertura da interface).
+        self._cabe_guardado = {}
+        self._cabe_calculando = set()
+        self._cabe_geracao = 0
+        self.cabe_pronto.connect(self._ao_calcular_cabe)
         self.estado_recebido.connect(self._ao_receber_estado)
         self.teste_terminou.connect(self._ao_terminar_teste)
         self.ida_terminou.connect(self._ao_terminar_ida)
@@ -428,6 +435,48 @@ class Estabilidade(Modulo):
         self._mov_habilitado = bool(habilitado)
         self._atualizar()
 
+    def ao_mudar_ferramenta(self, _f):
+        self._verificador = None        # o vaivém seguro muda com a ferramenta
+        self._cabe_guardado = {}
+        self._cabe_calculando = set()
+        self._cabe_geracao += 1         # contas em andamento (ferramenta antiga) são jogadas fora
+        if self.isVisible():
+            self._atualizar()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._atualizar()               # o "cabe" só é calculado com a aba à vista
+
+    def _calcular_cabe(self, chave, q0, junta):
+        """Calcula em segundo plano, com um verificador só desta conta."""
+        if chave in self._cabe_calculando:
+            return
+        self._cabe_calculando.add(chave)
+        geracao = self._cabe_geracao
+        try:
+            verificador = self._novo_verificador()
+        except Exception:      # noqa: BLE001 — sem a conta, o teste confere na hora
+            self._ao_calcular_cabe(chave, None, geracao)
+            return
+
+        def correr():
+            try:
+                cabe = {lado: self._amplitude_segura(q0, junta, max(AMPLITUDES), lado,
+                                                     verificador)
+                        for lado, _n in LADOS}
+            except Exception:      # noqa: BLE001
+                cabe = None
+            self.cabe_pronto.emit(chave, cabe, geracao)
+        threading.Thread(target=correr, daemon=True, name='vaivem-cabe').start()
+
+    def _ao_calcular_cabe(self, chave, cabe, geracao):
+        self._cabe_calculando.discard(chave)
+        if geracao != self._cabe_geracao:
+            return
+        self._cabe_guardado[chave] = cabe
+        if self.isVisible():
+            self._atualizar()
+
     def ao_ler_juntas(self, juntas, robo_parado):
         self._juntas = list(juntas)
         self._parado = bool(robo_parado)
@@ -484,13 +533,13 @@ class Estabilidade(Modulo):
         """Calcula as 6 posições sugeridas (uns segundos, em segundo plano)."""
         self.calcular_btn.setEnabled(False)
         self.calcular_txt.setText('Calculando…')
-        ponta = getattr(self.janela.ros_node, 'ponta', 'nada')
+        f = self.janela.ferramenta_na_ponta()
 
         def correr():
             try:
-                v = VerificadorCampo(ferramenta_mm=COMPRIMENTO_CELULA_MM if ponta == 'celula'
-                                     else 0.0)
-                sug = posicoes_sugeridas(v, ler_pontos(), com_celula=(ponta == 'celula'),
+                comprimento, raio = medidas_da_ferramenta(f)
+                v = VerificadorCampo(ferramenta_mm=comprimento, raio_ferramenta_mm=raio)
+                sug = posicoes_sugeridas(v, ler_pontos(), com_celula=(f['nome'] == NOME_CELULA),
                                          ao_progresso=self.sugestoes_progresso.emit)
             except Exception as e:       # noqa: BLE001 — aparece na tela
                 sug = e
@@ -575,13 +624,17 @@ class Estabilidade(Modulo):
         self.aceleracao.setCurrentIndex(self.velocidade.currentIndex())
         self._atualizar()
 
-    def _amplitude_segura(self, q0, junta, pedida, lado='ambos'):
+    def _novo_verificador(self):
+        comprimento, raio = medidas_da_ferramenta(self.janela.ferramenta_na_ponta())
+        return VerificadorCampo(ferramenta_mm=comprimento, raio_ferramenta_mm=raio)
+
+    def _amplitude_segura(self, q0, junta, pedida, lado='ambos', verificador=None):
         """Maior vaivém (≤ pedido, de 5 em 5°) cujo caminho inteiro é seguro, ou 0.
         lado 'ambos': ±a em volta da posição; '+' ou '-': só para aquele lado."""
-        if self._verificador is None:
-            ponta = getattr(self.janela.ros_node, 'ponta', 'nada')
-            self._verificador = VerificadorCampo(
-                ferramenta_mm=COMPRIMENTO_CELULA_MM if ponta == 'celula' else 0.0)
+        if verificador is None:
+            if self._verificador is None:
+                self._verificador = self._novo_verificador()
+            verificador = self._verificador
         a = pedida
         while a >= 5:
             mais, menos = list(q0), list(q0)
@@ -593,10 +646,26 @@ class Estabilidade(Modulo):
                 trechos = ((q0, menos), (menos, q0))
             else:
                 trechos = ((q0, mais), (mais, menos), (menos, q0))
-            if all(self._verificador.verificar(x, y)[0] for x, y in trechos):
+            if all(verificador.verificar(x, y)[0] for x, y in trechos):
                 return a
             a -= 5
         return 0
+
+    def _maximo_da_area(self, q0, junta, amp, lado):
+        """(velocidade máxima %, nome da área) se o vaivém passa por uma área de
+        velocidade menor do campo (seguranca.AREAS_VELOCIDADE), senão (None, '')."""
+        mais, menos = list(q0), list(q0)
+        mais[junta] += amp
+        menos[junta] -= amp
+        trechos = {'+': ((q0, mais),), '-': ((q0, menos),)}.get(lado, ((mais, menos),))
+        if self._verificador is None:
+            self._verificador = self._novo_verificador()
+        menor, nome = None, ''
+        for x, y in trechos:
+            m, n = self._verificador.velocidade_maxima(x, y)
+            if m is not None and (menor is None or m < menor):
+                menor, nome = m, n
+        return menor, nome
 
     def _testar(self):
         pos = self._pos()
@@ -613,6 +682,13 @@ class Estabilidade(Modulo):
                 f'NÃO É SEGURO fazer o vaivém da {JOINT_NAMES[junta]} nesta posição: nem com '
                 '±5° o caminho fica dentro do campo de trabalho e longe dos obstáculos. '
                 'Escolha outra posição ou outra junta.')
+            return
+        maximo, area = self._maximo_da_area(q0, junta, amp, lado)
+        if maximo is not None and max(vel, acel) > maximo:
+            self.janela.alerta.mostrar(
+                f'Esse vaivém passa pela área {area}, onde a segurança deixa no máximo '
+                f'{maximo}% de velocidade e de aceleração. Escolha até {maximo}% (o teste a '
+                f'{max(vel, acel)}% seria feito a {maximo}% e gravado errado).', 'aviso')
             return
         robo = 'gêmeo' if self.janela.sim_mode else 'robô'
         reduzido = (f'ATENÇÃO: o vaivém vai ser {_texto_vaivem(amp, lado)}, e não '
@@ -763,15 +839,16 @@ class Estabilidade(Modulo):
             self.cabe_txt.setText('')
             return
         pedida, lado = self.amplitude.currentData(), self.lado.currentData()
-        guardadas = self.__dict__.setdefault('_cabe_guardado', {})
+        guardadas = self._cabe_guardado
         chave = (pos['id'], tuple(pos['juntas']), junta)
         if chave not in guardadas:
-            try:
-                guardadas[chave] = {l: self._amplitude_segura(list(pos['juntas']), junta,
-                                                              max(AMPLITUDES), l)
-                                    for l, _n in LADOS}
-            except Exception:      # noqa: BLE001 — sem a conta, o teste confere na hora
-                guardadas[chave] = None
+            if self.isVisible():
+                self._calcular_cabe(chave, list(pos['juntas']), junta)
+                self.cabe_txt.setText('Calculando até onde o vaivém cabe nesta posição…')
+                self.cabe_txt.setStyleSheet(f'color: {COR["texto_fraco"]};')
+            else:
+                self.cabe_txt.setText('')
+            return
         cabe = guardadas[chave]
         if cabe is None:
             self.cabe_txt.setText('')
@@ -779,6 +856,16 @@ class Estabilidade(Modulo):
         nome = JOINT_NAMES[junta]
         resumo = (f'Nesta posição, a {nome} cabe com: os dois lados até ±{cabe["ambos"]}°, '
                   f'só o lado + até {cabe["+"]}°, só o lado − até {cabe["-"]}°.')
+        escolhido = cabe[lado]
+        if escolhido:
+            try:
+                maximo, area = self._maximo_da_area(list(pos['juntas']), junta,
+                                                    min(escolhido, pedida), lado)
+            except Exception:      # noqa: BLE001
+                maximo = None
+            if maximo is not None:
+                resumo += (f' Esse vaivém passa pela área {area}: velocidade e aceleração '
+                           f'no máximo {maximo}%.')
         escolhido = cabe[lado]
         if escolhido == 0:
             self.cabe_txt.setText(resumo + ' Do jeito escolhido, nenhum vaivém cabe.')

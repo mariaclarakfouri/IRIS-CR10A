@@ -5,12 +5,13 @@ import time
 
 from PyQt5.QtCore import QRegExp, QTimer, pyqtSignal
 from PyQt5.QtGui import QRegExpValidator
-from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLineEdit, QPushButton
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout
 
 from ..constantes import HOME_JOINTS, JOINT_MAX, JOINT_MIN, JOINT_NAMES
-from ..seguranca import NOME_EXPERIMENTO, ler_cortes
+from ..seguranca import NOME_EXPERIMENTO, ler_cortes, ler_limites_experimentos
 from ..tema import COR
-from ..widgets import Cartao, JointSpinBox, barra_e_campo, com_icone, rotulo
+from ..widgets import Cartao, Chip, JointSpinBox, barra_e_campo, com_icone, rotulo
 from .base import Modulo
 from .campo_trabalho import VELOCIDADE_MAX_PONTO
 
@@ -22,6 +23,16 @@ MOVIMENTO_GRANDE_GRAUS = 90
 # Os movimentos desta aba levam o nome do experimento: se houver um corte do
 # campo salvo para ele (aba Campo do Experimento), o servidor confere também.
 EXPERIMENTO = 'controle_juntas'
+PARTE_DO_BRACO = ('Base', 'Ombro', 'Cotovelo', 'Punho 1', 'Punho 2', 'Punho 3')
+DICA_JUNTAS = (
+    'O robô se move quando você arrasta a bolinha da barra, clica nas setinhas ou digita um '
+    'valor e aperta Enter (sem Enter, o valor digitado é descartado). A rodinha do mouse e '
+    'cliques fora da bolinha não mexem em nada. Depois de conectar, os valores são lidos '
+    'direto do robô.')
+DICA_POSICAO = (
+    'Escreva o ângulo de cada junta e clique em "Ir para esta posição": nada se move antes '
+    'disso. J3 vai até ±160°; as outras até ±360°. O caminho é conferido pela segurança do '
+    'campo de trabalho.')
 
 
 class ControleJuntas(Modulo):
@@ -35,18 +46,23 @@ class ControleJuntas(Modulo):
     def construir(self):
         self.jog_result.connect(self._on_jog_result)
 
-        juntas = Cartao(
-            'Juntas',
-            'Cada junta vai de -180° a 180°. O robô se move quando você clica na bolinha '
-            'da barra e arrasta, clica nas setinhas ou digita um valor e aperta Enter '
-            '(sem Enter, o valor digitado é descartado). A rodinha do mouse e cliques '
-            'fora da bolinha não mexem em nada. Depois de '
-            'conectar, os valores mostrados são lidos direto do robô.')
-        grade = QGridLayout()
-        grade.setHorizontalSpacing(14)
-        grade.setVerticalSpacing(12)
-        grade.setColumnStretch(1, 1)
+        juntas = Cartao('Juntas')
+        juntas.setToolTip(DICA_JUNTAS)
+        selos = QHBoxLayout()
+        selos.setSpacing(8)
+        self.campo_chip = Chip()
+        self.limites_chip = Chip()
+        selos.addWidget(self.campo_chip)
+        selos.addWidget(self.limites_chip)
+        self.ferramenta_chip = Chip()
+        selos.addWidget(self.ferramenta_chip)
+        selos.addStretch(1)
+        juntas.corpo.addLayout(selos)
 
+        grade = QGridLayout()
+        grade.setHorizontalSpacing(16)
+        grade.setVerticalSpacing(14)
+        grade.setColumnStretch(1, 1)
         self.joint_sliders = []
         self.joint_spinboxes = []
         for i, nome in enumerate(JOINT_NAMES):
@@ -61,18 +77,27 @@ class ControleJuntas(Modulo):
             slider.sliderReleased.connect(self._request_jog_now)
             spin.confirmado.connect(self._request_jog)       # só no Enter
             spin.stepped.connect(self._request_jog)
-            grade.addWidget(rotulo(nome), i, 0)
+            nome_box = QVBoxLayout()
+            nome_box.setSpacing(0)
+            nome_box.addWidget(rotulo(nome))
+            nome_box.addWidget(rotulo(PARTE_DO_BRACO[i], 'cartaoTexto'))
+            grade.addLayout(nome_box, i, 0)
             grade.addWidget(slider, i, 1)
             grade.addWidget(spin, i, 2)
             self.joint_sliders.append(slider)
             self.joint_spinboxes.append(spin)
         juntas.corpo.addLayout(grade)
-        self.corte_txt = rotulo('', 'cartaoTexto')
-        self.corte_txt.setWordWrap(True)
-        juntas.corpo.addWidget(self.corte_txt)
+
+        direita = QVBoxLayout()
+        direita.setSpacing(16)
+        direita.addWidget(self._cartao_posicao())
+        direita.addStretch(1)
+        linha = QHBoxLayout()
+        linha.setSpacing(16)
+        linha.addWidget(juntas, 3)
+        linha.addLayout(direita, 2)
+        self.layout_modulo.addLayout(linha)
         self.atualizar_corte()
-        self.layout_modulo.addWidget(juntas)
-        self.layout_modulo.addWidget(self._cartao_posicao())
 
         self.layout_modulo.addStretch()
 
@@ -85,41 +110,69 @@ class ControleJuntas(Modulo):
         self._last_jog_time = 0.0
 
     def atualizar_corte(self):
-        """Mostra se este experimento usa um corte do campo (aba Campo do Experimento)."""
+        """Selos com o campo deste experimento (geral ou cortado) e os limites próprios
+        de velocidade, aceleração e torque (aba Campo do Experimento)."""
         corte = ler_cortes().get(EXPERIMENTO)
         if corte:
-            self.corte_txt.setText(
-                'Campo deste experimento: CORTADO (aba Campo do Experimento). Os movimentos '
-                f'daqui só vão dentro do corte, de {float(corte["z_min_mm"]):.0f} a '
-                f'{float(corte["z_max_mm"]):.0f} mm de altura.')
-            self.corte_txt.setStyleSheet(f'color: {COR["aviso_texto"]};')
+            self.campo_chip.definir('Campo cortado', COR['aviso_suave'], COR['aviso_texto'])
+            self.campo_chip.setToolTip(
+                'Os movimentos daqui só vão dentro do corte da aba Campo do Experimento, de '
+                f'{float(corte["z_min_mm"]):.0f} a {float(corte["z_max_mm"]):.0f} mm de altura.')
         else:
-            self.corte_txt.setText('Campo deste experimento: o campo de trabalho geral.')
-            self.corte_txt.setStyleSheet(f'color: {COR["texto_fraco"]};')
+            self.campo_chip.definir('Campo geral', COR['trilho'], COR['texto_medio'])
+            self.campo_chip.setToolTip('Os movimentos daqui usam o campo de trabalho geral.')
+        lim = ler_limites_experimentos().get(EXPERIMENTO) or {}
+        curto, partes = [], []
+        if lim.get('velocidade'):
+            curto.append(f'vel. {lim["velocidade"]}%')
+            partes.append(f'velocidade até {lim["velocidade"]}%')
+        if lim.get('aceleracao'):
+            curto.append(f'acel. {lim["aceleracao"]}%')
+            partes.append(f'aceleração até {lim["aceleracao"]}%')
+        tor = [f'{JOINT_NAMES[j]} {t:.0f} N·m' for j, t in enumerate(lim.get('torque_nm') or [])
+               if t]
+        if tor:
+            curto.append('torque')
+            partes.append('torque até ' + ', '.join(tor) + ' (passou, o robô para)')
+        if partes:
+            self.limites_chip.definir('Limites: ' + ' · '.join(curto), COR['aviso_suave'],
+                                      COR['aviso_texto'])
+            self.limites_chip.setToolTip('Limites deste experimento (aba Campo do Experimento): '
+                                         + ', '.join(partes) + '.')
+            self.limites_chip.show()
+        else:
+            self.limites_chip.hide()
+        f = lim.get('ferramenta')
+        if f:
+            self.ferramenta_chip.definir(f['nome'], COR['trilho'], COR['texto_medio'])
+            self.ferramenta_chip.setToolTip(
+                'Ferramenta na ponta neste experimento (aba Campo do Experimento): os '
+                'movimentos daqui são conferidos com ela.')
+            self.ferramenta_chip.show()
+        else:
+            self.ferramenta_chip.hide()
 
     def _cartao_posicao(self):
-        c = Cartao(
-            'Ir para uma posição',
-            'Escreva o ângulo de cada junta (em graus) e clique em "Ir para esta posição". '
-            'Nada se move enquanto você escreve: o robô só vai depois de você confirmar. '
-            'J3 vai até ±160°; as outras até ±360°. Como todo movimento, o caminho é '
-            'conferido pela segurança do campo de trabalho.')
+        c = Cartao('Ir para uma posição')
+        c.setToolTip(DICA_POSICAO)
         grade = QGridLayout()
-        grade.setHorizontalSpacing(14)
-        grade.setVerticalSpacing(8)
+        grade.setHorizontalSpacing(12)
+        grade.setVerticalSpacing(10)
         numero = QRegExpValidator(QRegExp(r'^-?\d{0,3}([.,]\d{0,3})?$'))
         self.posicao_edits = []
         for i, nome in enumerate(JOINT_NAMES):
             edit = QLineEdit()
             edit.setValidator(numero)
             lo, hi = LIMITES_POSICAO[i]
-            edit.setPlaceholderText(f'{lo:.0f} a {hi:.0f}')
-            edit.setMaximumWidth(140)
-            grade.addWidget(rotulo(nome), i // 3, (i % 3) * 2)
-            grade.addWidget(edit, i // 3, (i % 3) * 2 + 1)
+            edit.setPlaceholderText(f'{lo:.0f} a {hi:.0f}°')
+            linha, col = i // 2, (i % 2) * 2
+            grade.addWidget(rotulo(nome), linha, col, Qt.AlignRight | Qt.AlignVCenter)
+            grade.addWidget(edit, linha, col + 1)
             self.posicao_edits.append(edit)
-        grade.setColumnStretch(6, 1)
+        grade.setColumnStretch(1, 1)
+        grade.setColumnStretch(3, 1)
         c.corpo.addLayout(grade)
+        c.corpo.addSpacing(4)
         botoes = QHBoxLayout()
         botoes.setSpacing(10)
         atual = QPushButton('Usar a posição atual')
@@ -277,6 +330,11 @@ class ControleJuntas(Modulo):
             else:
                 self.janela.alerta.mostrar(f'Erro no movimento: {msg}', 'erro')
             return
-        self.janela.alerta.mostrar('Movimento enviado ao robô.', 'info')
+        if 'passa pela área' in (msg or ''):
+            self.janela.alerta.mostrar(
+                'Movimento enviado ao robô, com a velocidade limitada pela segurança '
+                + msg.split('(', 1)[-1].rstrip(')') + '.', 'aviso')
+        else:
+            self.janela.alerta.mostrar('Movimento enviado ao robô.', 'info')
         if self._jog_pending:
             QTimer.singleShot(80, self._send_jog)

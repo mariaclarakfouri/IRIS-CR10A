@@ -19,10 +19,9 @@ variação delas, use "Duplicar".
 """
 import copy
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QDoubleSpinBox,
     QGridLayout,
     QHBoxLayout,
@@ -31,13 +30,14 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
 )
 
+from ..robot_view import preaquecer
+from ..seguranca import NOME_CELULA, NOME_MAO_COVVI, NOME_NADA
 from ..tema import COR
 from ..widgets import Cartao, com_icone, rotulo
 from .base import Modulo
 from .tabelas import _fmt, _tabela
 
-NADA = 'Nada (flange)'
-CELULA = 'Célula de carga FA7155'
+NADA, CELULA, MAO_COVVI = NOME_NADA, NOME_CELULA, NOME_MAO_COVVI
 
 # Do cr10_robot_com_celula.xacro: flange fixo 6 mm + célula 36,8 mm + acoplador
 # 12,5 mm + ponteira 18 mm = face de contato a 67,7 mm do flange; massas 51,8 +
@@ -52,10 +52,22 @@ FIXAS = [
      'raio_mm': 44.0, 'massa_kg': 0.384, 'cm_z_mm': 19.5,
      'nota': 'Medidas do modelo do gêmeo com a ponteira, mantidas de propósito para dar '
              'folga de segurança. Raio de 44 mm com o conector do cabo (corpo ⌀75).'},
+    {'nome': MAO_COVVI, 'comprimento_mm': 219.0, 'desvio_x_mm': 0.0, 'desvio_y_mm': 0.0,
+     'raio_mm': 118.0, 'massa_kg': 0.65, 'cm_z_mm': 91.0,
+     'nota': 'Do projeto do gêmeo (cr10twin): acoplador ⌀75 × 55,5 mm e a mão por cima. '
+             'Comprimento e raio medidos nas malhas da mão, no pior caso (dedos abertos: '
+             'pontas a 219 mm do flange; polegar aberto a até 118 mm do eixo). Massa: '
+             '0,5 kg da mão (o payload do gêmeo) + 0,15 kg do acoplador; centro de massa '
+             'estimado. Vale pesar a mão de verdade.'},
 ]
+# Mão COVVI: do ~/cr10twin (hand_pack e touch_pack). Montagem: Link6 → acoplador
+# (PecasProtese, ⌀75 × 55,46 mm, 0,150 kg, CM a 27,7 mm) → mão com Rx(+90°), dedos
+# no sentido +z do flange. Comprimento e raio: vértices das malhas de
+# linear_covvi_hand_gazebo.urdf postos no flange, varrendo o fechamento dos dedos e
+# a rotação do polegar (dedos abertos: z até 218,9 mm; raio até 117,3 mm). Massa da
+# mão: payload_kg = 0,5 do touch_pack (o URDF da mão só tem massas de enfeite). CM
+# da mão estimado no meio da altura dela (~110 mm): (0,15×27,7 + 0,5×110)/0,65 ≈ 91 mm.
 NOMES_FIXOS = {f['nome'] for f in FIXAS}
-# O que o comando iris abriu (parâmetro "ponta" da interface) → ferramenta.
-DA_PONTA = {'celula': CELULA, 'nada': NADA}
 
 # (chave, rótulo, mínimo, máximo, casas, sufixo)
 CAMPOS = (
@@ -80,15 +92,11 @@ def _resumo(f):
 class Ferramentas(Modulo):
     NOME = 'Ferramentas'
     ICONE = 'tool'
-    DESCRICAO = ('Qual ferramenta está na ponta do robô e as medidas de cada uma. O IRIS usa a '
-                 'ferramenta escolhida para calcular até onde o robô pode ir, sem medir os '
-                 'pontos de novo.')
+    DESCRICAO = ('As ferramentas que podem ir na ponta do robô e as medidas de cada uma. A '
+                 'ferramenta na ponta é escolhida na aba Campo do Experimento.')
 
     def construir(self):
         self.ferramentas = copy.deepcopy(FIXAS)
-        ponta = str(getattr(self.janela.ros_node, 'ponta', 'nada') or 'nada')
-        self.ponta_aberta = DA_PONTA.get(ponta, NADA)
-        self.ativa_nome = self.ponta_aberta
         self._editando = None          # nome da ferramenta no formulário (None = nova)
 
         self.layout_modulo.addWidget(self._cartao_ativa())
@@ -96,40 +104,51 @@ class Ferramentas(Modulo):
         self.layout_modulo.addWidget(self._cartao_formulario())
         self._redesenhar()
         self._fechar_formulario()
+        # Monta já (em segundo plano) o robô 3D com cada ferramenta: trocar na aba
+        # Campo do Experimento fica instantâneo.
+        QTimer.singleShot(3000, lambda: preaquecer(self.ferramentas))
 
     # ------------------------------------------------------------------
     # API para a janela e os outros módulos
     # ------------------------------------------------------------------
 
     def ativa(self):
-        """A ferramenta na ponta agora (cópia do dicionário)."""
-        for f in self.ferramentas:
-            if f['nome'] == self.ativa_nome:
-                return dict(f)
-        return dict(FIXAS[0])
+        """A ferramenta na ponta agora (a escolhida na aba Campo do Experimento)."""
+        return dict(self.janela.ferramenta_na_ponta())
+
+    def ao_mudar_ferramenta(self, _f):
+        self._mostrar_ativa()
 
     # ------------------------------------------------------------------
     # Tela
     # ------------------------------------------------------------------
 
     def _cartao_ativa(self):
-        c = Cartao('Na ponta agora', 'Escolha a ferramenta que está montada no robô. Ela vale '
-                                     'para o IRIS inteiro e vai gravada em cada ponto do Campo '
-                                     'de Trabalho.')
+        c = Cartao('Na ponta agora')
         linha = QHBoxLayout()
         linha.setSpacing(12)
-        self.ativa_combo = QComboBox()
-        self.ativa_combo.setMinimumWidth(280)
-        self.ativa_combo.activated.connect(self._escolher_ativa)
-        linha.addWidget(self.ativa_combo)
+        self.ativa_nome_txt = rotulo('', 'statValor')
+        linha.addWidget(self.ativa_nome_txt)
         self.ativa_resumo = rotulo('', 'valorMono')
         linha.addWidget(self.ativa_resumo, 1)
+        trocar = QPushButton('Trocar na aba Campo do Experimento')
+        trocar.setObjectName('discreto')
+        trocar.setToolTip('A ferramenta é escolhida junto com o experimento e o campo: o '
+                          'gêmeo, os robôs 3D e a segurança passam a usar ela.')
+        trocar.clicked.connect(self._ir_para_experimento)
+        linha.addWidget(trocar)
         c.corpo.addLayout(linha)
-        self.ativa_aviso = rotulo('', 'cartaoTexto')
-        self.ativa_aviso.setWordWrap(True)
-        self.ativa_aviso.setStyleSheet(f'color: {COR["aviso_texto"]};')
-        c.corpo.addWidget(self.ativa_aviso)
         return c
+
+    def _mostrar_ativa(self):
+        f = self.ativa()
+        self.ativa_nome_txt.setText(f['nome'])
+        self.ativa_resumo.setText(_resumo(f))
+
+    def _ir_para_experimento(self):
+        m = self.janela.modulo('Campo do Experimento')
+        if m is not None:
+            self.janela.mostrar_modulo(m)
 
     def _cartao_lista(self):
         c = Cartao('Ferramentas cadastradas',
@@ -238,31 +257,8 @@ class Ferramentas(Modulo):
                 self.tab.selectRow(i)
         self.tab.blockSignals(False)
 
-        self.ativa_combo.blockSignals(True)
-        self.ativa_combo.clear()
-        for f in self.ferramentas:
-            self.ativa_combo.addItem(f['nome'])
-        self.ativa_combo.setCurrentText(self.ativa_nome)
-        self.ativa_combo.blockSignals(False)
-        ativa = self.ativa()
-        self.ativa_resumo.setText(_resumo(ativa))
-        self._atualizar_aviso()
+        self._mostrar_ativa()
         self._ao_selecionar()
-
-    def _atualizar_aviso(self):
-        """Avisa quando a escolha não bate com o jeito que o iris foi aberto
-        (a célula é a única ferramenta que liga coisas: o nó dela e o desenho)."""
-        if self.ponta_aberta == CELULA and self.ativa_nome != CELULA:
-            txt = ('O IRIS foi aberto com a célula na ponta (com-celula). Se a célula saiu '
-                   'do robô, abra sem o "com-celula".')
-        elif self.ponta_aberta != CELULA and self.ativa_nome == CELULA:
-            txt = ('O IRIS foi aberto sem a célula: a aba Célula de Carga e o desenho da '
-                   'célula no Robô 3D estão desligados. Para usar a célula, abra com '
-                   '"com-celula" (iris com-celula ou iris gemeo com-celula).')
-        else:
-            txt = ''
-        self.ativa_aviso.setText(txt)
-        self.ativa_aviso.setVisible(bool(txt))
 
     def _ao_selecionar(self):
         f = self._selecionada()
@@ -280,16 +276,6 @@ class Ferramentas(Modulo):
     # ------------------------------------------------------------------
     # Ações
     # ------------------------------------------------------------------
-
-    def _escolher_ativa(self, indice):
-        nome = self.ativa_combo.itemText(indice)
-        if nome == self.ativa_nome:
-            return
-        self.ativa_nome = nome
-        self.janela.salvar_config()
-        self.janela.log(f'Ferramenta na ponta: {nome} ({_resumo(self.ativa())}).')
-        self.janela.alerta.mostrar(f'Ferramenta na ponta: {nome}.', 'ok')
-        self._redesenhar()
 
     def _abrir_formulario(self, dados, editando, titulo):
         self._editando = editando
@@ -350,8 +336,6 @@ class Ferramentas(Modulo):
         else:
             i = next(i for i, f in enumerate(self.ferramentas) if f['nome'] == self._editando)
             self.ferramentas[i] = nova
-            if self.ativa_nome == self._editando:
-                self.ativa_nome = nome
             texto = f'Ferramenta "{nome}" alterada'
         self.janela.salvar_config()
         self.janela.log(f'{texto}: {_resumo(nova)}.')
@@ -367,8 +351,6 @@ class Ferramentas(Modulo):
                                      'Apagar'):
             return
         self.ferramentas.remove(f)
-        if self.ativa_nome == f['nome']:
-            self.ativa_nome = self.ponta_aberta
         self.janela.salvar_config()
         self.janela.log(f'Ferramenta "{f["nome"]}" apagada.')
         self._fechar_formulario()
@@ -392,18 +374,8 @@ class Ferramentas(Modulo):
             except (KeyError, TypeError, ValueError):
                 continue
             self.ferramentas.append(nova)
-        # A ferramenta salva só vale se combina com o jeito que o iris foi aberto:
-        # aberto com a célula (com-celula), é a célula; sem ela, qualquer outra.
-        salva = dados.get('ferramenta_ativa')
-        nomes = {f['nome'] for f in self.ferramentas}
-        if self.ponta_aberta == CELULA:
-            self.ativa_nome = CELULA
-        elif salva in nomes and salva != CELULA:
-            self.ativa_nome = salva
-        else:
-            self.ativa_nome = NADA
         self._redesenhar()
 
     def salvar_config(self, dados):
         dados['ferramentas'] = [f for f in self.ferramentas if f['nome'] not in NOMES_FIXOS]
-        dados['ferramenta_ativa'] = self.ativa_nome
+        dados.pop('ferramenta_ativa', None)     # agora fica em ferramenta_na_ponta.json

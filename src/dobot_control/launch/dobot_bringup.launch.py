@@ -11,9 +11,10 @@ Argumentos:
     robot_ip  IP do CR10 (default 192.168.5.2)
     cenario   laboratorio | vazio  (default laboratorio) — cenário do gêmeo
     janela    true | false (default true) — false abre o gêmeo sem a janela 3D
-    celula    true | false (default false) — célula de carga FA7155 com a ponteira na
-              ponta: o nó celula_carga lê a célula (no gêmeo, a força simulada) e o
-              gêmeo e o Robô 3D mostram a célula. false = nada na ponta.
+
+A ferramenta na ponta não é argumento: é escolhida na aba Campo do Experimento da
+interface (seguranca.FERRAMENTA_PATH), e o servidor, a interface e o gêmeo seguem.
+O nó da célula de carga sempre sobe e lê a célula quando o conversor está ligado.
 
 Exemplos:
     ros2 launch dobot_control dobot_bringup.launch.py
@@ -35,7 +36,6 @@ def _setup(context):
     robot_ip = context.launch_configurations['robot_ip'].strip()
     cenario = context.launch_configurations['cenario'].strip()
     janela = context.launch_configurations['janela'].strip()
-    celula = context.launch_configurations['celula'].strip().lower() in ('true', '1', 'sim')
 
     if modo not in ('real', 'sim'):
         raise RuntimeError(f"modo deve ser 'real' ou 'sim', não {modo!r}")
@@ -55,35 +55,30 @@ def _setup(context):
             executable='dobot_action_server',
             name='dobot_action_server',
             output='screen',
-            # 'ponta': com a célula, a ponta dela também não pode sair do campo.
-            parameters=[{'robot_ip': robot_ip, 'modo': modo,
-                         'ponta': 'celula' if celula else 'nada'}],
+            parameters=[{'robot_ip': robot_ip, 'modo': modo}],
         ),
         Node(
             package='dobot_gui',
             executable='dobot_gui',
             name='dobot_gui_node',
             output='screen',
-            parameters=[{'modo': modo, 'robot_ip': robot_ip,
-                         'ponta': 'celula' if celula else 'nada'}],
+            parameters=[{'modo': modo, 'robot_ip': robot_ip}],
         ),
-    ]
-    if celula:
-        # Leitura da célula (real: conversor USB-RS485; sim: sensor simulado).
-        actions.append(Node(
+        # Leitura da célula de carga (conversor USB-RS485, quando ligado).
+        Node(
             package='dobot_celula',
             executable='celula_carga',
             name='celula_carga',
             output='screen',
             parameters=[{'modo': modo}],
-        ))
+        ),
+    ]
     if gemeo or modo == 'sim':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(
                 get_package_share_directory('dobot_twin'), 'launch', 'gemeo.launch.py')),
             launch_arguments={'modo': modo, 'robot_ip': robot_ip,
-                              'cenario': cenario, 'janela': janela,
-                              'celula': 'true' if celula else 'false'}.items()))
+                              'cenario': cenario, 'janela': janela}.items()))
 
     return actions
 
@@ -95,6 +90,5 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_ip', default_value='192.168.5.2'),
         DeclareLaunchArgument('cenario', default_value='laboratorio'),
         DeclareLaunchArgument('janela', default_value='true'),
-        DeclareLaunchArgument('celula', default_value='false'),
         OpaqueFunction(function=_setup),
     ])

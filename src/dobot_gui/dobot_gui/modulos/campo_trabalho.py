@@ -48,6 +48,7 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QPushButton,
     QTableWidgetItem,
+    QWidget,
 )
 
 from ..campo import eh_referencia
@@ -55,7 +56,7 @@ from ..seguranca import altura_da_mesa, modelo_robo
 from ..constantes import JOINT_NAMES, SETTINGS_PATH
 from ..robot_view import RobotView
 from ..sincronia import Sincronia, id_do_ponto
-from ..tema import COR
+from ..tema import COR, make_icon
 from ..widgets import Cartao, com_icone, rotulo
 from .base import Modulo
 from .tabelas import _fmt, _tabela
@@ -89,6 +90,12 @@ FLUXO_MUDO_S = 1.0           # sem o tópico de estado, o 3D segue a leitura da 
 ESPERA_ENVIO_MS = 1500
 # Sem mudança, busca os pontos do outro computador de tempos em tempos.
 BUSCAR_A_CADA_MS = 120000
+
+
+def _curto(caminho):
+    """Caminho com ~ no lugar da pasta pessoal (cabe melhor na tela)."""
+    casa = os.path.expanduser('~')
+    return '~' + caminho[len(casa):] if caminho.startswith(casa + os.sep) else caminho
 
 
 def _agora():
@@ -133,12 +140,22 @@ class CampoTrabalho(Modulo):
         if callable(assinar):
             assinar(self.amostra_recebida.emit, lambda _texto: None)
 
-        self.layout_modulo.addWidget(self._cartao_gravar())
-        linha = QHBoxLayout()
+        # Gravar pontos e os pontos gravados ficam ocultos até clicar nos botões do
+        # cartão de cima (pedido dela); ocultam de novo ao trancar o Gerenciamento.
+        self.layout_modulo.addWidget(self._cartao_botoes())
+        self.cartao_gravar = self._cartao_gravar()
+        self.cartao_gravar.hide()
+        self.layout_modulo.addWidget(self.cartao_gravar)
+        # Os pontos gravados (tabela + robô 3D do campo medido) ficam ocultos até
+        # clicar em "Mostrar campo de trabalho" (pedido dela); ocultam de novo ao trancar.
+        self.bloco_pontos = QWidget()
+        linha = QHBoxLayout(self.bloco_pontos)
+        linha.setContentsMargins(0, 0, 0, 0)
         linha.setSpacing(16)
         linha.addWidget(self._cartao_pontos(), 3)
         linha.addWidget(self._cartao_3d(), 2)
-        self.layout_modulo.addLayout(linha, 1)
+        self.bloco_pontos.hide()
+        self.layout_modulo.addWidget(self.bloco_pontos, 1)
         self.layout_modulo.addWidget(self._cartao_3d_base())
         self.sinc = Sincronia(PONTOS_PATH)
         self._sinc_rodando = False
@@ -198,15 +215,61 @@ class CampoTrabalho(Modulo):
         linha.addWidget(self.teto_btn)
         c.corpo.addLayout(linha)
 
-        self.contagem_txt = rotulo('', 'cartaoTexto')
-        c.corpo.addWidget(self.contagem_txt)
         return c
+
+    def _cartao_botoes(self):
+        """Cartão de cima: quantos pontos há e os botões que abrem o resto."""
+        c = Cartao('Pontos do campo de trabalho')
+        linha = QHBoxLayout()
+        linha.setSpacing(10)
+        self.contagem_txt = rotulo('', 'cartaoTexto')
+        linha.addWidget(self.contagem_txt, 1)
+        self.gravar_pontos_btn = QPushButton()
+        self.gravar_pontos_btn.setObjectName('secundario')
+        self.gravar_pontos_btn.setCursor(Qt.PointingHandCursor)
+        self.gravar_pontos_btn.clicked.connect(
+            lambda: self.abrir_gravacao(not self.cartao_gravar.isVisibleTo(self)))
+        linha.addWidget(self.gravar_pontos_btn)
+        self.mostrar_pontos_btn = QPushButton()
+        self.mostrar_pontos_btn.setObjectName('secundario')
+        self.mostrar_pontos_btn.setCursor(Qt.PointingHandCursor)
+        self.mostrar_pontos_btn.clicked.connect(
+            lambda: self.mostrar_pontos(not self.bloco_pontos.isVisibleTo(self)))
+        linha.addWidget(self.mostrar_pontos_btn)
+        c.corpo.addLayout(linha)
+        self._textos_botoes()
+        return c
+
+    def _textos_botoes(self):
+        gravando = hasattr(self, 'cartao_gravar') and self.cartao_gravar.isVisibleTo(self)
+        mostrando = hasattr(self, 'bloco_pontos') and self.bloco_pontos.isVisibleTo(self)
+        self.gravar_pontos_btn.setText('Fechar gravação de pontos' if gravando
+                                       else 'Gravar pontos')
+        self.gravar_pontos_btn.setIcon(make_icon('x' if gravando else 'save', COR['texto']))
+        self.mostrar_pontos_btn.setText('Ocultar pontos do campo de trabalho' if mostrando
+                                        else 'Mostrar pontos do campo de trabalho')
+        self.mostrar_pontos_btn.setIcon(make_icon('olho_fechado' if mostrando else 'olho',
+                                                  COR['texto']))
+
+    def abrir_gravacao(self, abrir):
+        """Mostra ou oculta o cartão de gravar pontos."""
+        self.cartao_gravar.setVisible(abrir)
+        self._textos_botoes()
+
+    def mostrar_pontos(self, mostrar):
+        """Mostra ou oculta os pontos gravados (tabela e robô 3D do campo medido)."""
+        self.bloco_pontos.setVisible(mostrar)
+        self._textos_botoes()
+
+    def ao_bloquear(self):
+        """A área Gerenciamento trancou: gravar e os pontos voltam a ficar ocultos."""
+        self.abrir_gravacao(False)
+        self.mostrar_pontos(False)
 
     def _cartao_3d(self):
         c = Cartao('Robô 3D', 'Clique num ponto da tabela: ele aparece em azul. Só mostra; '
                               'o robô só se move em "Levar até o ponto".')
-        ponta = getattr(self.janela.ros_node, 'ponta', 'celula')
-        self.robot_view = RobotView(ferramenta='celula' if ponta == 'celula' else None)
+        self.robot_view = RobotView(ferramenta=self.janela.ferramenta_na_ponta())
         self.robot_view.setMinimumHeight(420)
         # Vista mais aberta que a do Robô 3D: o campo vai até ~1 m em volta e 1,4 m de altura.
         self.robot_view.camera.dist = 3.9
@@ -244,11 +307,10 @@ class CampoTrabalho(Modulo):
                    'imaginárias verticais subindo do contorno da base, cortadas por até onde o '
                    'braço chega com a ponta para baixo em cada altura. Nunca passa do campo '
                    'medido ponto a ponto. Todo movimento por comando é recusado se, no destino '
-                   'ou no caminho, o flange (ou a ponta da célula) sair deste campo, ou se '
+                   'ou no caminho, o flange (ou a ponta da ferramenta) sair deste campo, ou se '
                    'qualquer peça do robô bater na mesa, nas paredes retas (computador e '
                    'esquerda) ou no teto.')
-        ponta = getattr(self.janela.ros_node, 'ponta', 'celula')
-        self.robot_view_base = RobotView(ferramenta='celula' if ponta == 'celula' else None)
+        self.robot_view_base = RobotView(ferramenta=self.janela.ferramenta_na_ponta())
         self.robot_view_base.setMinimumHeight(460)
         self.robot_view_base.camera.dist = 3.9
         self.robot_view_base.camera.el = math.radians(24.0)
@@ -266,9 +328,10 @@ class CampoTrabalho(Modulo):
                             getattr(self, 'robot_view_base', None)) if v is not None]
 
     def _cartao_pontos(self):
-        c = Cartao('Pontos gravados', f'Salvos em {PONTOS_PATH} (abre em planilha) e iguais em '
-                                      'todos os computadores, pelo GitHub. Para mudar o nome de '
-                                      'um ponto, clique duas vezes no nome.')
+        c = Cartao('Pontos gravados',
+                   f'Salvos em {_curto(PONTOS_PATH)} (abre em planilha) e iguais em todos os '
+                   'computadores, pelo GitHub. Para mudar o nome de um ponto, clique duas '
+                   'vezes no nome.')
         self.sinc_txt = rotulo('Sincronizando com o GitHub…', 'cartaoTexto')
         self.sinc_txt.setWordWrap(True)
         self.sinc_txt.setStyleSheet(f'color: {COR["texto_fraco"]};')
@@ -307,6 +370,10 @@ class CampoTrabalho(Modulo):
     # ------------------------------------------------------------------
     # Leituras
     # ------------------------------------------------------------------
+
+    def ao_mudar_ferramenta(self, f):
+        self.robot_view.definir_ferramenta(f)
+        self.robot_view_base.definir_ferramenta(f)
 
     def ao_ler_juntas(self, juntas, robo_parado):
         self._juntas = list(juntas)

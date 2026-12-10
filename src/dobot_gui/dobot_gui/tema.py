@@ -241,6 +241,7 @@ QPushButton#segmento:disabled { color: %(desabilitado_texto)s; }
 
 /* ===== Sub-abas dentro de um módulo ===== */
 QTabWidget#subAbas::pane { border: none; top: 0px; }
+QTabWidget#subAbas QTabBar { font-size: 13px; font-weight: 600; }   /* o Qt mede as abas com esta */
 QTabWidget#subAbas QTabBar::tab {
     background-color: transparent; color: %(texto_fraco)s; border: none;
     border-bottom: 3px solid transparent; padding: 9px 16px 7px 16px; margin-right: 0px;
@@ -250,6 +251,26 @@ QTabWidget#subAbas QTabBar::tab:hover { color: %(texto)s; }
 QTabWidget#subAbas QTabBar::tab:selected {
     color: %(texto)s; border-bottom: 3px solid %(primaria)s;
 }
+
+/* ===== Tela da senha (Gerenciamento) ===== */
+QFrame#cartaoSenha {
+    background-color: %(cartao)s; border: 1px solid %(borda)s; border-radius: 10px;
+}
+QLabel#senhaSelo {
+    background-color: %(primaria_suave)s; border-radius: 32px;
+}
+QLabel#senhaTitulo { font-size: 20px; font-weight: 600; color: %(texto)s; }
+QLabel#senhaSub { font-size: 13px; color: %(texto_fraco)s; }
+QLabel#senhaErro { font-size: 12px; font-weight: 600; color: %(perigo)s; }
+QFrame#cartaoSenha QLineEdit {
+    min-height: 34px; padding: 4px 10px; font-size: 14px; border-radius: 6px;
+}
+QFrame#cartaoSenha QLineEdit:focus { padding: 3px 9px; }
+QFrame#cartaoSenha QLineEdit[erro="true"] { border: 2px solid %(perigo)s; padding: 3px 9px; }
+QFrame#cartaoSenha QPushButton { min-height: 32px; font-size: 14px; border-radius: 6px; }
+QPushButton#secundario[compacto="true"] { min-height: 16px; padding: 3px 10px; font-size: 12px; }
+QLabel#seloAberto { font-size: 12px; font-weight: 600; color: %(sucesso)s; }
+QTabWidget#subAbas::right-corner { bottom: 0px; }
 
 /* ===== Tabelas ===== */
 QTableWidget {
@@ -374,6 +395,14 @@ STYLE_SHEET = (
 )
 
 
+def _caminho_olho():
+    from PyQt5.QtGui import QPainterPath
+    c = QPainterPath(QPointF(1.5, 8))
+    c.quadTo(QPointF(8, 1.5), QPointF(14.5, 8))
+    c.quadTo(QPointF(8, 14.5), QPointF(1.5, 8))
+    return c
+
+
 def make_icon(kind, color='#ffffff', size=16):
     """Ícones de traço fino desenhados em código (sem depender de arquivos)."""
     scale = 2
@@ -472,6 +501,24 @@ def make_icon(kind, color='#ffffff', size=16):
     elif kind == 'tool':      # Ferramentas: chave de boca
         linha(3, 13, 9.2, 6.8)
         painter.drawArc(QRectF(7.5, 2, 7, 7), -135 * 16, 270 * 16)
+    elif kind == 'cadeado':   # Gerenciamento: área com senha
+        painter.drawRoundedRect(QRectF(3, 7, 10, 7.5), 1.5, 1.5)
+        painter.drawArc(QRectF(5, 2, 6, 8), 0, 180 * 16)
+        linha(5, 6, 5, 7)
+        linha(11, 6, 11, 7)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(8, 10.8), 1.1, 1.1)
+    elif kind in ('olho', 'olho_fechado'):   # mostrar / esconder a senha
+        painter.drawPath(_caminho_olho())
+        painter.drawEllipse(QPointF(8, 8), 2.2, 2.2)
+        if kind == 'olho_fechado':
+            linha(2.5, 13.5, 13.5, 2.5)
+    elif kind == 'cadeado_aberto':
+        painter.drawRoundedRect(QRectF(3, 7, 10, 7.5), 1.5, 1.5)
+        painter.drawArc(QRectF(5, 2, 6, 8), 20 * 16, 160 * 16)
+        linha(5, 6, 5, 7)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(8, 10.8), 1.1, 1.1)
     elif kind == 'robot':     # ícone do aplicativo: braço articulado
         pen.setWidthF(2.0)
         painter.setPen(pen)

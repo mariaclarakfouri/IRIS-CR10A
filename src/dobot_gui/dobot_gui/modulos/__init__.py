@@ -12,8 +12,12 @@ from .ferramentas import Ferramentas
 from .registro import Registro
 from .robo_3d import Robo3D
 
-MODULOS = [ControleJuntas, CelulaCarga, Robo3D, Ferramentas, CampoTrabalho, CampoExperimento,
-           Estabilidade]
+MODULOS = [ControleJuntas, CelulaCarga, Ferramentas, CampoTrabalho, CampoExperimento,
+           Estabilidade, Robo3D]
+
+# Estes ficam dentro da aba Gerenciamento, que pede senha: mexem nos parâmetros
+# de segurança (campo de trabalho, ferramentas, limites de velocidade).
+MODULOS_GERENCIAMENTO = [CampoTrabalho, Ferramentas, Estabilidade]
 
 # O Registro fica separado, no fim da barra lateral (é da plataforma, não um ensaio).
 MODULO_REGISTRO = Registro

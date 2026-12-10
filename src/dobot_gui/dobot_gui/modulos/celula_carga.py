@@ -19,8 +19,9 @@ from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QGridLayout,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QPushButton,
     QTableWidgetItem,
     QVBoxLayout,
@@ -28,7 +29,7 @@ from PyQt5.QtWidgets import (
 
 from ..grafico_ao_vivo import GraficoAoVivo
 from ..tema import COR
-from ..widgets import Cartao, rotulo
+from ..widgets import Cartao, Chip, rotulo
 from .tabelas import _ajustar_altura, _fmt, _tabela
 from .base import Modulo
 
@@ -60,8 +61,9 @@ SOLTA_N = 0.2                # abaixo disso (em módulo) a ponteira está solta
 # Resolução da FA7155: 0,03% do fundo de escala (manual, pág. 7) = 0,12 N. Abaixo
 # disso o número é ruído, e o valor grande da ponteira mostra 0,00 N.
 RESOLUCAO_N = 0.0003 * 400.0
-SEM_DADOS = ('Sem dados da célula. Abra com a célula: iris (robô real) ou iris '
-             'gemeo (gêmeo virtual) com "com-celula": iris com-celula ou iris gemeo com-celula.')
+SEM_DADOS = ('Sem dados da célula. Confira se o conversor USB-RS485 está ligado no '
+             'computador. No gêmeo virtual a célula não mede força.')
+SEM_DADOS_CURTO = 'Sem dados da célula'
 
 
 def _motivo_sem_dados(e):
@@ -113,21 +115,18 @@ class CelulaCarga(Modulo):
         lay = self.layout_modulo
         barra = QHBoxLayout()
         barra.setSpacing(10)
-        # Online / offline: o primeiro item da barra.
-        self.status_txt = rotulo('', 'cartaoTexto')
-        fonte = self.status_txt.font()
-        fonte.setBold(True)
-        self.status_txt.setFont(fonte)
-        barra.addWidget(self.status_txt)
-        barra.addSpacing(12)
+        self.status_chip = Chip()
+        barra.addWidget(self.status_chip)
+        barra.addStretch()
         barra.addWidget(rotulo('Janela'))
         self.janela_combo = QComboBox()
         for s in JANELAS_S:
             self.janela_combo.addItem(f'últimos {s} s', s)
         self.janela_combo.setCurrentIndex(JANELAS_S.index(JANELA_PADRAO_S))
         barra.addWidget(self.janela_combo)
-        self.tara_btn = QPushButton('Tarar (zerar os 6 eixos)')
-        self.tara_btn.setObjectName('discreto')
+        barra.addSpacing(6)
+        self.tara_btn = QPushButton('Tarar')
+        self.tara_btn.setObjectName('secundario')
         self.tara_btn.setToolTip('Zera os 6 eixos pela média do último meio segundo. É uma '
                                  'subtração no programa: some ao fechar. Faça com a ponteira '
                                  'livre, sem encostar em nada.')
@@ -137,8 +136,13 @@ class CelulaCarga(Modulo):
         self.limpar_tara_btn.setObjectName('discreto')
         self.limpar_tara_btn.clicked.connect(self.janela.ros_node.pedir_limpar_tara)
         barra.addWidget(self.limpar_tara_btn)
-        barra.addStretch()
         lay.addLayout(barra)
+
+        # Uma faixa só com o "sem dados" (em vez de repetir em cada gráfico).
+        self.sem_dados = rotulo(SEM_DADOS, 'alerta')
+        self.sem_dados.setProperty('tipo', 'aviso')
+        self.sem_dados.setWordWrap(True)
+        lay.addWidget(self.sem_dados)
 
         self.aviso = rotulo('', 'cartaoTexto')
         self.aviso.setWordWrap(True)
@@ -147,25 +151,23 @@ class CelulaCarga(Modulo):
 
         lay.addWidget(self._cartao_ponteira())
 
-        grade = QGridLayout()
-        grade.setHorizontalSpacing(16)
-        grade.setVerticalSpacing(16)
-        grade.setColumnStretch(0, 4)
-        grade.setColumnStretch(1, 3)
-        grade.setColumnMinimumWidth(1, 470)   # tabela de 7 colunas inteira
+        graficos = QHBoxLayout()
+        graficos.setSpacing(16)
         c1 = Cartao('Força')
         self.graf_forca = GraficoAoVivo('força (N)', EIXOS_TELA[:3], 'N')
         c1.corpo.addWidget(self.graf_forca)
-        c1.corpo.addStretch()     # o cartão estica com a tabela ao lado; o gráfico fica em cima
-        grade.addWidget(c1, 0, 0)
+        graficos.addWidget(c1, 1)
         c2 = Cartao('Momento')
         self.graf_momento = GraficoAoVivo('momento (N·m)', EIXOS[3:], 'N·m')
         c2.corpo.addWidget(self.graf_momento)
-        c2.corpo.addStretch()     # o cartão estica com a tabela ao lado; o gráfico fica em cima
-        grade.addWidget(c2, 1, 0)
+        graficos.addWidget(c2, 1)
+        lay.addLayout(graficos)
 
-        c3 = Cartao('Valores', 'Valor atual, porcentagem do fundo de escala e estatísticas '
-                               'da janela escolhida.')
+        baixo = QHBoxLayout()
+        baixo.setSpacing(16)
+        c3 = Cartao('Valores')
+        c3.setToolTip('Valor atual, porcentagem do fundo de escala e estatísticas da janela '
+                      'escolhida.')
         self.tab = _tabela(['Eixo', 'Atual', '% escala', 'Média', 'Desvio', 'Mín', 'Máx'],
                            len(EIXOS) + 2)
         for i, (e, u) in enumerate(list(zip(EIXOS_TELA, UNIDADES)) + [('|F|', 'N'), ('|M|', 'N·m')]):
@@ -173,47 +175,58 @@ class CelulaCarga(Modulo):
             for c in range(1, 7):
                 self.tab.setItem(i, c, QTableWidgetItem('—'))
         _ajustar_altura(self.tab)
+        cab = self.tab.horizontalHeader()
+        cab.setSectionResizeMode(QHeaderView.Stretch)
+        cab.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         c3.corpo.addWidget(self.tab)
-        grade.addWidget(c3, 0, 1)
+        baixo.addWidget(c3, 3)
 
         c4 = Cartao('Estado da célula')
         self.estado_txt = rotulo('', 'cartaoTexto')
         self.estado_txt.setWordWrap(True)
         c4.corpo.addWidget(self.estado_txt)
         c4.corpo.addStretch()
-        grade.addWidget(c4, 1, 1)
-        lay.addLayout(grade)
+        baixo.addWidget(c4, 2)
+        lay.addLayout(baixo)
         lay.addStretch()
         for g in (self.graf_forca, self.graf_momento, self.graf_ponteira):
-            g.mostrar_aviso(SEM_DADOS)
-        self.estado_txt.setText(SEM_DADOS)
+            g.mostrar_aviso(SEM_DADOS_CURTO)
+        self.estado_txt.setText(SEM_DADOS_CURTO + '.')
 
         self._timer = QTimer(self)
         self._timer.setInterval(QUADRO_MS)
         self._timer.timeout.connect(self._redesenhar)
         self._timer.start()
+        self._atualizar_status({}, time.monotonic())     # o selo já aparece ao abrir
 
     def _cartao_ponteira(self):
-        c = Cartao('Força na ponteira', 'Ao longo do eixo da ponteira. Positiva = apertando '
-                                        '(empurrando contra algo); negativa = puxando. Já com '
-                                        'a tara.')
+        c = Cartao('Força na ponteira')
+        c.setToolTip('Ao longo do eixo da ponteira, já com a tara. Positiva = apertando '
+                     '(empurrando contra algo); negativa = puxando.')
         linha = QHBoxLayout()
-        linha.setSpacing(24)
-        col = QVBoxLayout()
-        col.setSpacing(4)
+        linha.setSpacing(16)
+        bloco = QFrame()
+        bloco.setObjectName('blocoPonteira')
+        bloco.setStyleSheet(
+            f'QFrame#blocoPonteira {{ background-color: {COR["linha_alterna"]}; '
+            f'border: 1px solid {COR["linha_suave"]}; border-radius: 8px; }}')
+        bloco.setMinimumWidth(250)
+        col = QVBoxLayout(bloco)
+        col.setContentsMargins(16, 14, 16, 14)
+        col.setSpacing(6)
+        col.addWidget(rotulo('AGORA', 'statRotulo'))
         self.ponteira_valor = rotulo('—')
         self._cor_ponteira = None
         self._pintar_ponteira(COR['texto'])
-        self.ponteira_valor.setMinimumWidth(230)
         col.addWidget(self.ponteira_valor)
         self.ponteira_txt = rotulo('', 'cartaoTexto')
         col.addWidget(self.ponteira_txt)
+        col.addStretch()
         self.inverter_chk = QCheckBox('Inverter sinal')
         self.inverter_chk.setToolTip('Marque se, na bancada, apertar a ponteira com o dedo der '
                                      'número negativo (fiação ou montagem da célula ao contrário).')
         col.addWidget(self.inverter_chk)
-        col.addStretch()
-        linha.addLayout(col)
+        linha.addWidget(bloco)
         self.graf_ponteira = GraficoAoVivo('força (N)', ['ponteira'], 'N')
         linha.addWidget(self.graf_ponteira, 1)
         c.corpo.addLayout(linha)
@@ -241,8 +254,7 @@ class CelulaCarga(Modulo):
         self._n = 0
         self._ylims = [None, None, None]
         for g in (self.graf_forca, self.graf_momento, self.graf_ponteira):
-            g.mostrar_aviso('Célula de carga offline: os gráficos voltam sozinhos quando ela '
-                            'mandar dados.')
+            g.mostrar_aviso('Célula offline: o gráfico volta sozinho quando ela mandar dados')
         for i in range(self.tab.rowCount()):
             for c in range(1, self.tab.columnCount()):
                 self.tab.item(i, c).setText('—')
@@ -367,20 +379,21 @@ class CelulaCarga(Modulo):
         self.aviso.show()
 
     def _mostrar_status(self, texto, cor, dica):
-        if (texto, cor) != self._status_atual:          # setStyleSheet só quando muda
+        """Selo de estado da célula (online, sem dados, offline) e a faixa de "sem
+        dados" (só quando nada chega)."""
+        if (texto, cor) != self._status_atual:          # só troca o estilo quando muda
             self._status_atual = (texto, cor)
-            self.status_txt.setText(texto)
-            self.status_txt.setStyleSheet(f'color: {cor};')
-        self.status_txt.setToolTip(dica)
+            self.status_chip.definir(texto, cor)
+            self.sem_dados.setVisible(cor != COR['sucesso'])
+        self.status_chip.setToolTip(dica)
 
     def _atualizar_status(self, e, agora):
         """● online / conectada sem dados / offline, a partir do estado que o nó
         da célula manda 1×/s e da chegada das amostras."""
         if not e or agora - self._estado_t > 3.0:
             self._mostrar_status('● offline', COR['perigo'],
-                                 'O nó da célula não está rodando. Abra a plataforma com a '
-                                 'célula: iris com-celula (robô real) ou iris gemeo '
-                                 'com-celula (gêmeo virtual).')
+                                 'O nó da célula não está rodando: feche e abra o iris de '
+                                 'novo.')
             return
         gemeo = e.get('fonte') == 'simulacao'
         origem = 'gêmeo virtual' if gemeo else f'célula real em {e.get("porta") or "?"}'
@@ -393,7 +406,7 @@ class CelulaCarga(Modulo):
                                  'mandando dados. No terminal, as linhas do ft_receiver dizem a '
                                  'porta e o que falta (cabo, fonte de 24 V).')
         elif e.get('conectado') and not gemeo:
-            self._mostrar_status('● conectada, sem dados', COR['aviso_texto'], _motivo_sem_dados(e))
+            self._mostrar_status('● conectada, sem dados', COR['aviso'], _motivo_sem_dados(e))
         else:
             motivo = (f' ({e["erro"]})' if e.get('erro') else '')
             self._mostrar_status('● offline', COR['perigo'],
@@ -405,7 +418,7 @@ class CelulaCarga(Modulo):
         e = self._estado
         self._atualizar_status(e, time.monotonic())
         if not e or time.monotonic() - self._estado_t > 3.0:
-            self.estado_txt.setText(SEM_DADOS)
+            self.estado_txt.setText(SEM_DADOS_CURTO + '.')
             return
         if e.get('fonte') == 'simulacao':
             linhas = ['Fonte: gêmeo virtual (sensor de força simulado do Gazebo).']
@@ -422,7 +435,9 @@ class CelulaCarga(Modulo):
             linhas.append(f'Recebendo: {e.get("taxa_hz", 0):.0f} amostras/s.')
         elif e.get('conectado'):
             linhas.append('Porta aberta, mas sem medidas: ' + _motivo_sem_dados(e))
-        if e.get('baud'):
+        if e.get('fonte') == 'simulacao':
+            pass                     # o gêmeo não tem conversor nem velocidade de porta
+        elif e.get('baud'):
             linhas.append(f'Velocidade: {e["baud"]} baud'
                           + (' (automática: tenta 1000000 e 115200)' if e.get('baud_auto') else '')
                           + '.')

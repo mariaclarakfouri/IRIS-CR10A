@@ -22,4 +22,16 @@ Créditos e licenças do pacote dobot_twin
   feedback da porta 30004 (espelho_node.py) seguem o kinematics.py e o
   real_driver.py do mesmo projeto cr10twin.
 
+- meshes/covvi/acoplador_protese.stl: cópia SEM ALTERAÇÃO de
+  src/touch_pack/meshes/PecasProtese.stl do mesmo projeto cr10twin (acoplador
+  da mão COVVI no flange).
+  meshes/covvi/mao_covvi.stl: as malhas da mão COVVI de
+  src/hand_pack/urdf/linear_meshes/ do mesmo projeto, montadas numa malha só na
+  posição de dedos abertos, no referencial do flange (mm), como no
+  cr10_covvi_gazebo.launch.py de lá (acoplador de 55,46 mm e a mão com Rx(+90°)),
+  e simplificadas para ~30 mil triângulos.
+  meshes/covvi/*_3d.stl e *_3d_leve.stl: a partir das mesmas malhas, o
+  envoltório convexo de cada peça (sólidos simples, para o Robô 3D da
+  interface; o _leve é usado com o robô andando).
+
 O projeto cr10twin original não foi modificado.

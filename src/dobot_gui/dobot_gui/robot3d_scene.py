@@ -168,6 +168,13 @@ def tessellate_sphere(radius: float, rings: int = 8,
     return np.array(tris)
 
 
+def malha_pronta(caminho: str) -> bool:
+    """Malhas *_3d.stl / *_3d_leve.stl já vêm simplificadas para o Robô 3D (por
+    quádricas, que mantêm a forma): não passam pelo `decimate`."""
+    nome = os.path.basename(caminho).lower()
+    return nome.endswith('_3d.stl') or nome.endswith('_3d_leve.stl')
+
+
 def decimate(tris: np.ndarray, target: int) -> np.ndarray:
     """Reduz a malha por agrupamento de vértices numa grade regular."""
     n = tris.shape[0]
@@ -421,6 +428,7 @@ def parse_urdf(xml_text: str, *,
     # Carrega as geometrias de cada <visual>
     raw: list = []
     missing: list = []
+    prontas: set = set()      # índices em `raw` das malhas que já vêm simplificadas
     for le in root_el.findall('link'):
         lname = le.get('name', '')
         visuals = le.findall('visual')
@@ -447,6 +455,8 @@ def parse_urdf(xml_text: str, *,
                 except (OSError, UrdfSceneError):
                     missing.append(path)
                     continue
+                if malha_pronta(path):
+                    prontas.add(len(raw))
                 scale = mesh.get('scale')
                 if scale:
                     tris = tris * np.array([float(v) for v in scale.split()])
@@ -480,8 +490,12 @@ def parse_urdf(xml_text: str, *,
                           for _l, t, _c in raw])
         weights = spans / max(1e-9, float(spans.sum()))
         parts = []
-        for (lname, tris, color), wgt in zip(raw, weights):
+        for i, ((lname, tris, color), wgt) in enumerate(zip(raw, weights)):
             target = max(MIN_TRIS_PER_LINK, int(triangle_budget * wgt))
+            if lname.startswith('ferramenta_pronta_') or i in prontas:
+                # Já vem leve e feita para não ser simplificada (ferramenta_3d).
+                parts.append(VisualPart(link=lname, tris=tris, color=color))
+                continue
             parts.append(VisualPart(link=lname, tris=decimate(tris, target),
                                     color=color))
 

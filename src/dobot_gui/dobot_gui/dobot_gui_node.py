@@ -8,20 +8,29 @@ A interface está dividida em:
   ros_bridge.py     comunicação com o dobot_action_server
   constantes.py     valores fixos
 """
-import gc
-import signal
-import sys
-import threading
-import time
+import os
 
-import rclpy
-from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QApplication
+# Uma thread só para as contas do numpy, ANTES de ele ser carregado: o desenho do
+# robô 3D faz muitas contas pequenas por quadro, e as threads extras da biblioteca
+# de álgebra ficavam girando entre um quadro e outro, roubando processador da tela
+# (com a mão COVVI na ponta, o Robô 3D caía de ~50 para ~14 quadros por segundo).
+for _var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_var, '1')
 
-from .constantes import APP_NOME
-from .janela import JanelaPrincipal
-from .ros_bridge import RosBridge
-from .tema import STYLE_SHEET, app_icon
+import gc  # noqa: E402
+import signal  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+import rclpy  # noqa: E402
+from PyQt5.QtCore import QTimer  # noqa: E402
+from PyQt5.QtWidgets import QApplication  # noqa: E402
+
+from .constantes import APP_NOME  # noqa: E402
+from .janela import JanelaPrincipal  # noqa: E402
+from .ros_bridge import RosBridge  # noqa: E402
+from .tema import STYLE_SHEET, app_icon  # noqa: E402
 
 # Nomes antigos, mantidos para quem ainda os importa.
 MainWindow = JanelaPrincipal

@@ -45,7 +45,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from .campo import Campo, CampoDaBase, eh_referencia
-from .constantes import SETTINGS_PATH
+from .constantes import SETTINGS_PATH, VELOCIDADE_MAXIMA_PERMITIDA
 from .robot3d_scene import parse_urdf
 
 PONTOS_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'pontos_campo.csv')
@@ -57,6 +57,9 @@ EXPERIMENTOS = (
     ('controle_juntas', 'Controle das Juntas'),
 )
 NOME_EXPERIMENTO = dict(EXPERIMENTOS)
+# Limites escolhidos para cada experimento (aba Campo do Experimento), dentro do
+# que foi testado: velocidade e aceleração (%) e torque de cada junta (N·m).
+LIMITES_EXP_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'limites_experimentos.json')
 PASSO_GRAUS = 0.5          # o caminho é conferido a cada passo deste tamanho (por junta)
 TOLERANCIA_MM = 1.0        # arredondamento: até isto além da borda ainda conta como dentro
 # Limite de cada junta do CR10A (graus, convenção Dobot), com uma pequena folga:
@@ -64,6 +67,15 @@ TOLERANCIA_MM = 1.0        # arredondamento: até isto além da borda ainda cont
 LIMITES_JUNTA = (359.0, 359.0, 160.0, 359.0, 359.0, 359.0)
 COMPRIMENTO_CELULA_MM = 67.7   # célula de carga FA7155 (valor com a ponteira, por folga)
 RAIO_CELULA_MM = 44.0          # raio da célula (para a mesa: a ferramenta é um cilindro)
+# A ferramenta na ponta do robô: escolhida na aba Campo do Experimento (junto com o
+# experimento e o campo). A interface, o servidor de movimento e o gêmeo leem daqui.
+FERRAMENTA_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'ferramenta_na_ponta.json')
+# Experimentos registrados com um nome (aba Campo do Experimento): cada um guarda a
+# combinação inteira (tipo de experimento, ferramenta, corte do campo e limites).
+REGISTROS_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'experimentos_registrados.json')
+NOME_NADA = 'Nada (flange)'
+NOME_CELULA = 'Célula de carga FA7155'
+NOME_MAO_COVVI = 'Mão COVVI (prótese)'
 # Obstáculos do laboratório para o robô INTEIRO: as duas paredes retas criadas
 # no campo de trabalho e o teto. Ficam onde o CORPO do robô chegou na medição sem
 # bater em nada (o ponto mais longe de qualquer peça, nos pontos medidos que
@@ -76,6 +88,17 @@ PAREDES = (
     ('do computador', (0.0, -1.0), 724.6),
 )
 TETO_MM = 1370.7
+# Áreas do campo com velocidade máxima menor, pelos testes de estabilidade no
+# laboratório (aba Velocidade e Estabilidade). Área: (nome, direção (x, y) no
+# referencial do robô, distância do eixo da junta 1 em mm, velocidade máxima %):
+# a ponta está na área quando (x, y)·direção > distância. Vale para velocidade e
+# aceleração, e para o movimento inteiro se qualquer parte do caminho passar pela área.
+# 09/12/2026: do lado da Sugerida 2 (a metade do campo do outro lado da base em
+# relação à parede da esquerda) a J1 balançou a mesa a 40% e 50%; ela decidiu
+# 30% para tudo nesse lado.
+AREAS_VELOCIDADE = (
+    ('do lado da Sugerida 2', (1.0, 0.0), 0.0, 30),
+)
 # Peças que só giram em volta do eixo vertical (base, junta 1): não descem.
 PECAS_FIXAS_NA_ALTURA = ('base_link', 'Link1', 'ring_j1', 'cap_j1')
 NOME_DA_PECA = {
@@ -226,8 +249,17 @@ class VerificadorCampo:
     """Confere movimentos contra o campo calculado. Seguro para várias threads."""
 
     def __init__(self, ferramenta_mm=0.0, arquivo=PONTOS_PATH, urdf=None,
-                 arquivo_cortes=CORTES_PATH):
+                 arquivo_cortes=CORTES_PATH, arquivo_limites=LIMITES_EXP_PATH,
+                 raio_ferramenta_mm=None):
+        self.arquivo_limites = arquivo_limites
+        self._marca_limites = None
+        self._limites = {}
         self.ferramenta_mm = max(0.0, float(ferramenta_mm))
+        # Raio da ferramenta (cilindro em volta do eixo do flange). Sem dizer: o da
+        # célula de carga, a única ferramenta usada antes de existir a escolha.
+        if raio_ferramenta_mm is None:
+            raio_ferramenta_mm = RAIO_CELULA_MM if self.ferramenta_mm > 0 else 0.0
+        self.raio_ferramenta_mm = max(0.0, float(raio_ferramenta_mm))
         self.arquivo = arquivo
         self.arquivo_cortes = arquivo_cortes
         self.fk = ModeloRobo(urdf) if urdf else modelo_robo()
@@ -274,6 +306,46 @@ class VerificadorCampo:
                 self._cortes = ler_cortes(self.arquivo_cortes)
             return dict(self._cortes)
 
+    def limites(self, experimento=''):
+        """Limites escolhidos para o experimento (lidos de novo se o arquivo mudou):
+        {'velocidade', 'aceleracao', 'torque_nm'}, ou {} sem limites."""
+        if not experimento:
+            return {}
+        with self._trava:
+            try:
+                st = os.stat(self.arquivo_limites)
+                marca = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._limites, self._marca_limites = {}, None
+                return {}
+            if marca != self._marca_limites:
+                self._marca_limites = marca
+                self._limites = ler_limites_experimentos(self.arquivo_limites)
+            return dict(self._limites.get(experimento) or {})
+
+    def limite_do_movimento(self, inicio, alvo, experimento=''):
+        """(velocidade máx. % ou None, aceleração máx. % ou None, de onde vem) do MovJ:
+        a menor entre a área por onde o caminho passa (AREAS_VELOCIDADE) e o limite
+        escolhido para o experimento. None: sem limite além do escolhido na barra."""
+        v_area, area = self.velocidade_maxima(inicio, alvo)
+        lim = self.limites(experimento)
+        nome_exp = NOME_EXPERIMENTO.get(experimento, experimento)
+        v, a, motivos = v_area, v_area, []
+        if v_area is not None:
+            motivos.append(f'o caminho passa pela área {area}, onde o máximo é {v_area}%')
+        for chave, rotulo in (('velocidade', 'velocidade'), ('aceleracao', 'aceleração')):
+            x = lim.get(chave)
+            if x is None:
+                continue
+            atual = v if chave == 'velocidade' else a
+            if atual is None or x < atual:
+                if chave == 'velocidade':
+                    v = x
+                else:
+                    a = x
+                motivos.append(f'o limite de {rotulo} do experimento {nome_exp} é {x}%')
+        return v, a, '; '.join(motivos)
+
     def _montar(self):
         pontos = ler_pontos(self.arquivo)
         borda = [q for nome, q in pontos if not eh_referencia(nome)]
@@ -295,6 +367,22 @@ class VerificadorCampo:
         n = max(2, int(math.ceil(np.abs(b - a).max() / PASSO_GRAUS)) + 1)
         t = np.linspace(0.0, 1.0, n)[:, None]
         return a + (b - a) * t
+
+    def velocidade_maxima(self, inicio, alvo):
+        """(velocidade máxima % ou None, nome da área) do MovJ de `inicio` até `alvo`:
+        a menor entre as AREAS_VELOCIDADE por onde a ponta (flange ou ferramenta)
+        passa em qualquer momento do caminho. None: nenhuma área, vale a escolhida."""
+        qs = self.caminho(inicio, alvo)
+        flange, eixo = self.fk.flange(qs)
+        pontas = [flange[:, :2]]
+        if self.ferramenta_mm > 0:
+            pontas.append((flange + eixo * self.ferramenta_mm)[:, :2])
+        menor, nome = None, ''
+        for n, direcao, dist, vmax in AREAS_VELOCIDADE:
+            passa = any((xy @ np.asarray(direcao, float) > dist).any() for xy in pontas)
+            if passa and (menor is None or vmax < menor):
+                menor, nome = vmax, n
+        return menor, nome
 
     def verificar(self, inicio, alvo, experimento=''):
         """(ok, motivo). `inicio` e `alvo`: 6 ângulos (graus, convenção Dobot).
@@ -334,7 +422,7 @@ class VerificadorCampo:
                        + self._onde(campo, quem[pior], pecas, pior, fora)
                        + ' (o destino é seguro, mas o caminho do robô até ele não)' + fim)
 
-    def _avaliar(self, campo, qs, experimento=''):
+    def _avaliar(self, campo, qs, experimento='', mundo=None):
         """Para cada posição qs (N, 6): quanto (mm) ela está fora (o pior entre a
         ponta no campo, o robô inteiro nos obstáculos e o corte do experimento) e
         de quem. Devolve (fora (N,), quem [N], pecas)."""
@@ -352,8 +440,10 @@ class VerificadorCampo:
                     fora[i], quem[i] = d, nome
         # O robô INTEIRO contra os obstáculos: a mesa, as paredes retas criadas
         # no campo e o teto. Cada ponto do casco de cada peça (e da ferramenta).
-        raio_f = RAIO_CELULA_MM if self.ferramenta_mm > 0 else 0.0
-        for link, W in self.fk.pontos_no_mundo(qs, self.ferramenta_mm, raio_f).items():
+        raio_f = self.raio_ferramenta_mm if self.ferramenta_mm > 0 else 0.0
+        if mundo is None:
+            mundo = self.fk.pontos_no_mundo(qs, self.ferramenta_mm, raio_f)
+        for link, W in mundo.items():
             peca = NOME_DA_PECA.get(link, 'o robô')
             limites = [(f'bateria na parede {nome}|além dela', W[..., :2] @ np.asarray(n) - d)
                        for nome, n, d in PAREDES]
@@ -375,6 +465,60 @@ class VerificadorCampo:
                     fora[i] = d[i]
                     quem[i] = f'corte:{nome}|{nome_exp}'
         return fora, quem, pecas
+
+    def avaliar_no_3d(self, qs):
+        """[(mm fora, texto)] como avaliar_posicoes, e também o robô INTEIRO dentro
+        do campo (corpo_fora_do_campo): o que vale para o robô-alvo do Robô 3D.
+        A cinemática de cada posição é feita uma vez só para as duas contas."""
+        campo, erro = self.campo()
+        qs = np.atleast_2d(np.asarray(qs, float))
+        if campo is None:
+            return [(float('inf'), erro)] * len(qs)
+        raio_f = self.raio_ferramenta_mm if self.ferramenta_mm > 0 else 0.0
+        mundo = self.fk.pontos_no_mundo(qs, self.ferramenta_mm, raio_f)
+        fora, quem, pecas = self._avaliar(campo, qs, mundo=mundo)
+        corpo = self.corpo_fora_do_campo(qs, mundo=mundo)
+        saida = []
+        for i in range(len(qs)):
+            c, peca = corpo[i]
+            if c > fora[i] and c > TOLERANCIA_MM:
+                saida.append((c, f'{peca} passaria do campo de trabalho ({c:.0f} mm)'))
+            else:
+                saida.append((float(fora[i]),
+                              self._onde(campo, quem[i], pecas, i, fora) if quem[i] else ''))
+        return saida
+
+    def corpo_fora_do_campo(self, qs, mundo=None):
+        """Para cada posição (graus): quanto (mm) a peça do robô que mais passa
+        do campo de trabalho passa dele, e o nome dela. Confere o robô INTEIRO
+        (cada ponto do casco de cada peça e da ferramenta) contra o campo, não só
+        o flange: usado no Robô 3D, para o robô-alvo arrastado não passar do campo
+        desenhado. A segurança do movimento continua com avaliar_posicoes."""
+        campo, _erro = self.campo()
+        qs = np.atleast_2d(np.asarray(qs, float))
+        if campo is None:
+            return [(float('inf'), 'sem campo')] * len(qs)
+        tabela = self._tabela_raios(campo)
+        if mundo is None:
+            raio_f = self.raio_ferramenta_mm if self.ferramenta_mm > 0 else 0.0
+            mundo = self.fk.pontos_no_mundo(qs, self.ferramenta_mm, raio_f)
+        fora = np.full(len(qs), -np.inf)
+        quem = [''] * len(qs)
+        for link, W in mundo.items():
+            d = _fora_tabela(campo, tabela, W).max(axis=1)
+            for i in np.flatnonzero(d > fora):
+                fora[i], quem[i] = d[i], NOME_DA_PECA.get(link, 'o robô')
+        return [(float(fora[i]), quem[i]) for i in range(len(qs))]
+
+    def _tabela_raios(self, campo):
+        """Raio do campo a cada PASSO_TABELA_GRAUS e PASSO_TABELA_MM de altura
+        (refeita quando o campo muda)."""
+        guardada = getattr(self, '_tabela', None)
+        if guardada is None or guardada[0] is not campo:
+            angs = np.radians(np.arange(-180.0, 180.0, PASSO_TABELA_GRAUS))
+            zs = np.arange(campo.chao_z, campo.teto_z + PASSO_TABELA_MM, PASSO_TABELA_MM)
+            guardada = self._tabela = (campo, campo.raios_grade(angs, zs).T)
+        return guardada[1]
 
     def avaliar_posicoes(self, qs):
         """[(mm fora, texto)] para cada posição (graus): 0 ou menos = segura. Usado
@@ -482,6 +626,181 @@ def salvar_cortes(cortes, caminho=CORTES_PATH):
     os.replace(tmp, caminho)
 
 
+def _limite_ok(v, maximo):
+    """v (%), inteiro entre 1 e maximo, ou None (sem limite próprio)."""
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return None
+    return v if 1 <= v <= maximo else None
+
+
+def ler_limites_experimentos(caminho=LIMITES_EXP_PATH):
+    """{chave do experimento: {'velocidade': % ou None, 'aceleracao': % ou None,
+    'torque_nm': [6 × N·m ou None], 'ferramenta': {nome, medidas} ou None}}
+    ({} se nenhum)."""
+    try:
+        with open(caminho, encoding='utf-8') as f:
+            dados = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    saida = {}
+    for chave, lim in (dados.get('experimentos') or {}).items():
+        if chave not in NOME_EXPERIMENTO or not isinstance(lim, dict):
+            continue
+        torque = list(lim.get('torque_nm') or [])[:6]
+        torque += [None] * (6 - len(torque))
+        torque = [float(t) if isinstance(t, (int, float)) and t > 0 else None for t in torque]
+        saida[chave] = {'velocidade': _limite_ok(lim.get('velocidade'), VELOCIDADE_MAXIMA_PERMITIDA),
+                        'aceleracao': _limite_ok(lim.get('aceleracao'), VELOCIDADE_MAXIMA_PERMITIDA),
+                        'torque_nm': torque,
+                        'ferramenta': _ferramenta_ok(lim.get('ferramenta'))}
+    return saida
+
+
+CAMPOS_FERRAMENTA = ('comprimento_mm', 'desvio_x_mm', 'desvio_y_mm', 'raio_mm', 'massa_kg',
+                     'cm_z_mm')
+
+
+def _ferramenta_ok(f):
+    """A ferramenta guardada para um experimento (nome e medidas), ou None."""
+    if not isinstance(f, dict) or not f.get('nome'):
+        return None
+    try:
+        saida = {'nome': str(f['nome'])}
+        for chave in CAMPOS_FERRAMENTA:
+            v = float(f.get(chave) or 0.0)
+            if not math.isfinite(v):
+                return None
+            saida[chave] = v
+    except (TypeError, ValueError):
+        return None
+    return saida
+
+
+def medidas_da_ferramenta(f):
+    """(comprimento mm, raio mm) que a segurança usa para a ferramenta `f`: o raio
+    cobre também a ponta deslocada para o lado (desvio x, y)."""
+    if not f:
+        return 0.0, 0.0
+    desvio = math.hypot(f.get('desvio_x_mm', 0.0), f.get('desvio_y_mm', 0.0))
+    return max(0.0, f.get('comprimento_mm', 0.0)), max(f.get('raio_mm', 0.0), desvio)
+
+
+def ler_ferramenta_na_ponta(caminho=FERRAMENTA_PATH):
+    """A ferramenta na ponta agora ({nome, medidas}); sem arquivo: nada na ponta."""
+    try:
+        with open(caminho, encoding='utf-8') as f:
+            ferramenta = _ferramenta_ok(json.load(f).get('ferramenta'))
+    except (OSError, ValueError, AttributeError):
+        ferramenta = None
+    return ferramenta or _ferramenta_ok({'nome': NOME_NADA})
+
+
+def _registro_ok(r):
+    """Um registro válido (cópia arrumada) ou None."""
+    if not isinstance(r, dict) or not str(r.get('nome') or '').strip():
+        return None
+    chave = r.get('experimento')
+    if chave not in NOME_EXPERIMENTO:
+        return None
+    corte = r.get('corte')
+    if corte is not None and not (isinstance(corte, dict) and validar_corte(corte)[0]):
+        return None
+    lim = r.get('limites') or {}
+    torque = list(lim.get('torque_nm') or [])[:6]
+    torque += [None] * (6 - len(torque))
+    return {
+        'nome': str(r['nome']).strip(),
+        'registrado_em': str(r.get('registrado_em') or ''),
+        'experimento': chave,
+        'ferramenta': _ferramenta_ok(r.get('ferramenta')) or _ferramenta_ok({'nome': NOME_NADA}),
+        'corte': ({'poligono_mm': [[float(x), float(y)] for x, y in corte['poligono_mm']],
+                   'z_min_mm': float(corte['z_min_mm']), 'z_max_mm': float(corte['z_max_mm'])}
+                  if corte else None),
+        'limites': {
+            'velocidade': _limite_ok(lim.get('velocidade'), VELOCIDADE_MAXIMA_PERMITIDA),
+            'aceleracao': _limite_ok(lim.get('aceleracao'), VELOCIDADE_MAXIMA_PERMITIDA),
+            'torque_nm': [float(t) if isinstance(t, (int, float)) and t > 0 else None
+                          for t in torque]},
+    }
+
+
+def ler_registros(caminho=REGISTROS_PATH):
+    """[registro] dos experimentos registrados, na ordem em que foram registrados."""
+    try:
+        with open(caminho, encoding='utf-8') as f:
+            dados = json.load(f)
+    except (OSError, ValueError):
+        return []
+    saida = []
+    for r in dados.get('registros') or []:
+        r = _registro_ok(r)
+        if r is not None:
+            saida.append(r)
+    return saida
+
+
+def salvar_registros(registros, caminho=REGISTROS_PATH):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = caminho + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump({'versao': 1, 'registros': registros}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, caminho)
+
+
+def salvar_ferramenta_na_ponta(ferramenta, caminho=FERRAMENTA_PATH):
+    f = _ferramenta_ok(ferramenta)
+    if f is None:
+        raise ValueError('ferramenta inválida')
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = caminho + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as arq:
+        json.dump({'versao': 1, 'ferramenta': f}, arq, ensure_ascii=False, indent=1)
+    os.replace(tmp, caminho)
+    return f
+
+
+def salvar_limites_experimentos(limites, caminho=LIMITES_EXP_PATH):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = caminho + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump({'versao': 1, 'experimentos': limites}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, caminho)
+
+
+def areas_do_poligono(poligono_mm=None):
+    """Que velocidades valem numa região vista de cima: (lista das áreas de
+    AREAS_VELOCIDADE que ela toca [(nome, %)], True se uma parte dela fica fora de
+    todas). Sem polígono: o campo inteiro (toca todas e tem parte fora)."""
+    if poligono_mm is None or len(poligono_mm) < 3:
+        return [(n, v) for n, _d, _x, v in AREAS_VELOCIDADE], True
+    pts = np.asarray(poligono_mm, float)
+    tocadas, fora = [], np.ones(len(pts), bool)
+    for n, direcao, dist, vmax in AREAS_VELOCIDADE:
+        dentro = pts @ np.asarray(direcao, float) > dist
+        # Um polígono toca um semiplano se algum canto está nele.
+        if dentro.any():
+            tocadas.append((n, vmax))
+        fora &= ~dentro
+    return tocadas, bool(fora.any())
+
+
+def maximos_testados(posicoes):
+    """O maior torque (N·m) de cada junta visto nos testes de estabilidade que
+    ficaram estáveis (só o robô real mede torque). `posicoes`: as da aba
+    Velocidade e Estabilidade. [6 × N·m ou None]."""
+    maior = [None] * 6
+    for pos in posicoes or []:
+        for t in pos.get('testes') or []:
+            if t.get('resposta') != 'estavel':
+                continue
+            for j, v in enumerate((t.get('torque_max') or [])[:6]):
+                if isinstance(v, (int, float)) and math.isfinite(v):
+                    maior[j] = v if maior[j] is None else max(maior[j], v)
+    return maior
+
+
 def fora_do_corte(corte, pts):
     """Quanto (mm) cada ponto (N, 3) está fora do corte; 0 ou menos = dentro.
     Fora do polígono conta a distância até a borda dele; fora da faixa de alturas,
@@ -537,6 +856,27 @@ def _normalizar(nome):
     import unicodedata
     n = unicodedata.normalize('NFKD', (nome or '').strip().lower())
     return ''.join(c for c in n if not unicodedata.combining(c))
+
+
+PASSO_TABELA_GRAUS = 0.5
+PASSO_TABELA_MM = 5.0
+
+
+def _fora_tabela(campo, tabela, P):
+    """Como _fora_mm, para muitos pontos P (..., 3) mm de uma vez, pela tabela de
+    raios (vale o menor dos 4 vizinhos da tabela: o lado seguro)."""
+    x, y, z = P[..., 0], P[..., 1], P[..., 2]
+    n_ang, n_z = tabela.shape[1], tabela.shape[0]
+    a = (np.degrees(np.arctan2(y, x)) + 180.0) / PASSO_TABELA_GRAUS
+    i0 = np.floor(a).astype(int) % n_ang
+    i1 = (i0 + 1) % n_ang
+    k = np.clip((z - campo.chao_z) / PASSO_TABELA_MM, 0, n_z - 1)
+    j0 = np.floor(k).astype(int)
+    j1 = np.minimum(j0 + 1, n_z - 1)
+    r = np.minimum(np.minimum(tabela[j0, i0], tabela[j0, i1]),
+                   np.minimum(tabela[j1, i0], tabela[j1, i1]))
+    d = np.hypot(x, y) - r
+    return np.maximum(d, np.maximum(campo.chao_z - z, z - campo.teto_z))
 
 
 def _fora_mm(campo, p):

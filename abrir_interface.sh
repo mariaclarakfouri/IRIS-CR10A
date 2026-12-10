@@ -4,25 +4,26 @@
 #   iris                    robô REAL, com o gêmeo seguindo em tempo real
 #   iris gemeo              SIMULAÇÃO: só o gêmeo virtual se move, o robô real não
 #   iris sem-gemeo          robô REAL, sem abrir o gêmeo
-#   iris com-celula         com a célula de carga na ponta (padrão: nada na ponta)
 #
-# As opções se combinam: iris gemeo com-celula
+# A ferramenta na ponta (célula, mão COVVI, nada...) não é opção daqui: é escolhida
+# na aba Campo do Experimento, e o gêmeo, os robôs 3D e a segurança seguem.
 set -e
 
 # A pasta do projeto é a deste arquivo: funciona em qualquer computador e pasta.
 WORKSPACE_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
-FERRAMENTA=nada
 ARGS=()
 for opcao in "$@"; do
     case "$opcao" in
         gemeo|sim)   ARGS+=(modo:=sim) ;;
         sem-gemeo)   ARGS+=(gemeo:=false) ;;
-        com-celula|com-célula) FERRAMENTA=celula ;;
-        sem-nada)    FERRAMENTA=nada ;;     # nome antigo: já é o padrão
+        com-celula|com-célula|sem-nada)
+            echo "Aviso: \"$opcao\" não existe mais. A ferramenta na ponta agora se escolhe"
+            echo "na aba Campo do Experimento (o gêmeo e a segurança seguem). Abrindo assim mesmo."
+            ;;
         *)
             echo "Opção desconhecida: $opcao"
-            echo "Use: iris [gemeo | sem-gemeo] [com-celula]   (iris ajuda para detalhes)"
+            echo "Use: iris [gemeo | sem-gemeo]   (iris ajuda para detalhes)"
             exit 1
             ;;
     esac
@@ -53,7 +54,5 @@ source install/setup.bash
 # Não afeta o robô: a conexão com o CR10A é TCP (portas 29999 e 30004), não DDS.
 # Fica depois dos "source" para nenhum deles mudar o valor.
 export ROS_LOCALHOST_ONLY=1
-
-if [ "$FERRAMENTA" = celula ]; then ARGS+=(celula:=true); else ARGS+=(celula:=false); fi
 
 ros2 launch dobot_control dobot_bringup.launch.py "${ARGS[@]}"

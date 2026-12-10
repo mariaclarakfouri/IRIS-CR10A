@@ -8,10 +8,6 @@ Argumentos:
                         do robô real (o espelho não sobe)
     robot_ip  IP do CR10 para o espelho (default 192.168.5.2)
     janela    true | false (default true) — false sobe o Gazebo sem a janela 3D
-    celula    false | true (default false)
-                true  -> robô com a célula de carga FA7155 e a ponteira no
-                         flange (cr10_robot_com_celula.xacro), com o sensor de
-                         força simulado publicando em /sim/celula/wrench.
     cenario   laboratorio | vazio  (default laboratorio)
                 laboratorio -> o laboratório do cr10twin (research_lab.world):
                                piso, paredes, armários e a mesa onde o robô
@@ -45,7 +41,6 @@ def _setup(context):
     modo = context.launch_configurations['modo'].strip().lower()
     robot_ip = context.launch_configurations['robot_ip'].strip()
     janela = context.launch_configurations['janela'].strip().lower()
-    com_celula = context.launch_configurations['celula'].strip().lower() in ('true', '1', 'sim')
     cenario = context.launch_configurations['cenario'].strip().lower()
     if cenario not in CENARIOS:
         raise RuntimeError(
@@ -53,8 +48,9 @@ def _setup(context):
     world_name, (x, y, z) = CENARIOS[cenario]
 
     pkg = get_package_share_directory('dobot_twin')
-    modelo = 'cr10_robot_com_celula.xacro' if com_celula else 'cr10_robot.xacro'
-    full_urdf = xacro.process_file(os.path.join(pkg, 'urdf', modelo)).toxml()
+    # O robô é sempre o CR10 sem nada no flange: a ferramenta na ponta (escolhida
+    # na aba Campo do Experimento) é posta e trocada pelo nó gemeo_ferramenta.
+    full_urdf = xacro.process_file(os.path.join(pkg, 'urdf', 'cr10_robot.xacro')).toxml()
 
     # O gazebo_ros2_control lê o robot_description do robot_state_publisher e
     # repassa como argumento de linha de comando; comentários e quebras de
@@ -101,7 +97,10 @@ def _setup(context):
         for name in ('joint_state_broadcaster', 'cr10_group_controller')
     ]
 
-    actions = [gazebo, rsp, spawn, *spawners]
+    ferramenta = Node(package='dobot_twin', executable='gemeo_ferramenta',
+                      name='gemeo_ferramenta', output='screen')
+
+    actions = [gazebo, rsp, spawn, *spawners, ferramenta]
 
     if modo == 'real':
         actions.append(Node(
@@ -120,6 +119,5 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_ip', default_value='192.168.5.2'),
         DeclareLaunchArgument('janela', default_value='true'),
         DeclareLaunchArgument('cenario', default_value='laboratorio'),
-        DeclareLaunchArgument('celula', default_value='false'),
         OpaqueFunction(function=_setup),
     ])
