@@ -53,6 +53,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
 )
 
+from ..constantes import SETTINGS_PATH
 from ..seguranca import NOME_MAO_COVVI
 from ..tema import COR
 from ..widgets import Alerta, Cartao, Chip, barra_e_campo, rotulo
@@ -96,6 +97,9 @@ RESET_CAIXA_S = 2
 DESLIGAR_ESPERA_S = 3.0
 LEITURA_VELHA_S = 1.0
 ATUALIZA_TELA_MS = 200
+CONFERE_ENERGIA_MS = 1500    # depois de ligar a energia, pergunta à caixa ECI se ligou
+# Tudo o que o driver escreve, da última conexão (para descobrir o que houve).
+LOG_DRIVER = os.path.join(os.path.dirname(SETTINGS_PATH), 'covvi_driver.log')
 
 # Sequência de movimentos gravados (só na interface; não existe no cr10twin).
 SEQ_TICK_MS = 50
@@ -251,17 +255,31 @@ class DriverCovvi:
 
     def iniciar(self, ip, prefixo):
         self.saida.clear()
+        try:
+            os.makedirs(os.path.dirname(LOG_DRIVER), exist_ok=True)
+            arquivo = open(LOG_DRIVER, 'w', encoding='utf-8')
+            arquivo.write(f'--- driver da mão COVVI, IP {ip}, '
+                          f'{time.strftime("%Y-%m-%d %H:%M:%S")}\n')
+        except OSError:
+            arquivo = None
         self.proc = subprocess.Popen(self.comando(ip, prefixo), stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, start_new_session=True,
                                      env=ambiente_covvi(os.environ))
-        threading.Thread(target=self._ler_saida, args=(self.proc,), daemon=True,
+        threading.Thread(target=self._ler_saida, args=(self.proc, arquivo), daemon=True,
                          name='covvi-driver-saida').start()
 
-    def _ler_saida(self, proc):
-        for bruto in proc.stdout:
-            linha = bruto.decode('utf-8', errors='replace').rstrip()
-            if linha:
-                self.saida.append(linha)
+    def _ler_saida(self, proc, arquivo=None):
+        try:
+            for bruto in proc.stdout:
+                linha = bruto.decode('utf-8', errors='replace').rstrip()
+                if linha:
+                    self.saida.append(linha)
+                    if arquivo is not None:
+                        arquivo.write(linha + '\n')
+                        arquivo.flush()
+        finally:
+            if arquivo is not None:
+                arquivo.close()
 
     def vivo(self):
         return self.proc is not None and self.proc.poll() is None
@@ -310,6 +328,7 @@ class Protese(Modulo):
 
     mensagem = pyqtSignal(str, str)          # (texto, tipo do Alerta) de outras threads
     desligou = pyqtSignal()
+    conferido = pyqtSignal(object)           # respostas da caixa ECI sobre a mão
 
     def construir(self):
         self.driver = DriverCovvi()
@@ -330,6 +349,8 @@ class Protese(Modulo):
         self._seq_montando = False
         self.mensagem.connect(self._mostrar)
         self.desligou.connect(self._terminou_de_desligar)
+        self.conferido.connect(self._ao_conferir)
+        self._conferencia = None             # o que a caixa ECI disse da mão (ou None)
         atexit.register(self._encerrar_no_fim)
 
         self._timer_envio = QTimer(self)
@@ -587,6 +608,10 @@ class Protese(Modulo):
             texto, cor = 'Driver ligado, canal ECI desligado', COR['aviso']
         elif not self._energia:
             texto, cor = 'Canal ECI ligado, sem energia', COR['aviso']
+        elif self._conferencia is None:
+            texto, cor = 'Energia pedida: conferindo a mão…', COR['aviso']
+        elif not all(self._conferencia.values()):
+            texto, cor = 'A mão não ligou', COR['perigo']
         else:
             texto, cor = 'Conectada e ligada', COR['sucesso']
         self.chip.definir(texto, cor)
@@ -637,7 +662,8 @@ class Protese(Modulo):
         self._clientes, self._assinaturas = {}, []
         s, m = self._srv, self._msg
         for nome in ('SetCurrentGrip', 'SetDigitPosn', 'SetDigitPosnStop', 'SetHandPowerOn',
-                     'SetHandPowerOff', 'SetRealtimeCfg'):
+                     'SetHandPowerOff', 'SetRealtimeCfg', 'GetEciConnected', 'GetHandConnected',
+                     'GetHandPowerOn'):
             self._clientes[nome] = no.create_client(getattr(s, nome), f'{prefixo}/{nome}')
         for nome in ('DigitPosnAllMsg', 'DigitTouchAllMsg', 'MotorCurrentAllMsg',
                      'DigitStatusAllMsg', 'CurrentGripMsg', 'EnvironmentalMsg',
@@ -751,10 +777,75 @@ class Protese(Modulo):
             self._mostrar('O serviço de energia ainda não está pronto; tente de novo.', 'aviso')
             return
         self._energia = True
-        self._mostrar('Mão conectada e ligada (LED azul aceso).', 'ok')
-        self._registrar('mão COVVI conectada e ligada.')
+        self._conferencia = None
+        self._mostrar('Energia pedida à mão; conferindo com a caixa ECI se ela ligou…', 'info')
         self._atualizar_estado()
         QTimer.singleShot(ESPERA_TEMPO_REAL_MS, self._ligar_tempo_real)
+        QTimer.singleShot(CONFERE_ENERGIA_MS, self._conferir_mao)
+
+    def _conferir_mao(self):
+        """Pergunta à caixa ECI se ela está conectada, se a mão está conectada a
+        ela e se a energia da mão ligou (o pedido de energia não diz se deu certo)."""
+        if not (self._eci and self._energia and self.driver.vivo()):
+            return
+        perguntas = ('GetEciConnected', 'GetHandConnected', 'GetHandPowerOn')
+        respostas = {}
+        trava = threading.Lock()
+        avisado = []
+
+        def anotar(nome, valor):
+            # As respostas chegam pela thread do ROS: a trava garante um aviso só.
+            with trava:
+                respostas[nome] = valor
+                if len(respostas) == len(perguntas) and not avisado:
+                    avisado.append(True)
+                    self.conferido.emit(dict(respostas))
+
+        def resposta(nome, futuro):
+            try:
+                anotar(nome, bool(futuro.result().result))
+            except Exception:
+                anotar(nome, None)
+
+        for nome in perguntas:
+            req = getattr(self._srv, nome).Request()
+            if not self._chamar(nome, req, lambda f, n=nome: resposta(n, f)):
+                anotar(nome, None)
+
+    def _ao_conferir(self, r):
+        if not (self._eci and self._energia):
+            return
+        eci, mao, energia = (r.get('GetEciConnected'), r.get('GetHandConnected'),
+                             r.get('GetHandPowerOn'))
+        self._conferencia = {'eci': eci is not False, 'mao': mao is not False,
+                             'energia': energia is not False}
+        if eci is False:
+            texto = ('O driver não está conectado à caixa ECI. Confira o IP e o cabo de rede da '
+                     'caixa, e se ela está ligada.')
+        elif mao is False:
+            texto = ('A caixa ECI respondeu, mas diz que a MÃO NÃO ESTÁ CONECTADA a ela: confira '
+                     'o cabo entre a mão e a caixa ECI e se a mão tem alimentação/bateria. Por '
+                     'isso o LED azul não acende e a mão não obedece.')
+        elif energia is False:
+            texto = ('A mão está conectada à caixa ECI, mas a ENERGIA NÃO LIGOU. Tente "Energia: '
+                     'desligada/ligada" de novo; se continuar, desconecte, desligue e ligue a '
+                     'caixa ECI e conecte outra vez.')
+        elif None in (eci, mao, energia):
+            texto = ('A caixa ECI não respondeu à conferência; se o LED azul não acender, '
+                     'desconecte e conecte de novo.')
+            self._mostrar(texto, 'aviso')
+            self._registrar(f'conferência da mão sem resposta: {r}.', 'WARN')
+            self._atualizar_estado()
+            return
+        else:
+            self._mostrar('Mão conectada e ligada: a caixa ECI confirma (LED azul aceso).', 'ok')
+            self._registrar('mão COVVI conectada e ligada (confirmado pela caixa ECI).')
+            self._atualizar_estado()
+            return
+        self._mostrar(texto + f' (Mensagens do driver em {LOG_DRIVER}.)', 'erro')
+        self._registrar(f'a mão não ligou: caixa ECI={eci}, mão conectada={mao}, '
+                        f'energia={energia}.', 'ERROR')
+        self._atualizar_estado()
 
     def _ligar_tempo_real(self, tentativa=0):
         """Pede ao driver as leituras ao vivo (posição, toque, corrente...)."""
