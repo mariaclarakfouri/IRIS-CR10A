@@ -50,10 +50,18 @@ source install/setup.bash
 # Mão COVVI (aba Prótese): o driver e as mensagens moram no workspace do
 # cr10twin (~/install, ou IRIS_COVVI_WS). Carrega só esses dois pacotes, e só
 # se existirem; sem eles a interface abre normal e a aba avisa.
+# COLCON_CURRENT_PREFIX diz aos scripts da COVVI onde eles estão DE FATO: sem
+# isso, eles procuram a pasta onde foram compilados, e um ~/install copiado de
+# outro lugar (ex.: compilado em ~/RoboticArm/install) não carrega. E, se mesmo
+# assim falhar, só avisa: a COVVI nunca impede a interface de abrir.
 COVVI_WS="${IRIS_COVVI_WS:-$HOME/install}"
 for pacote in covvi_interfaces covvi_hand_driver; do
     if [ -f "$COVVI_WS/$pacote/share/$pacote/package.bash" ]; then
-        source "$COVVI_WS/$pacote/share/$pacote/package.bash"
+        if ! COLCON_CURRENT_PREFIX="$COVVI_WS/$pacote" \
+                source "$COVVI_WS/$pacote/share/$pacote/package.bash"; then
+            echo "Aviso: não deu para carregar $pacote de $COVVI_WS (aba Prótese sem a mão)."
+        fi
+        unset COLCON_CURRENT_PREFIX
     fi
 done
 

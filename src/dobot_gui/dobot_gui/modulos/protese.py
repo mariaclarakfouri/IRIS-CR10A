@@ -215,8 +215,10 @@ class DriverCovvi:
             # Aberta sem o abrir_interface.sh: carrega só os pacotes da COVVI
             # no processo do driver.
             pasta = _pasta_covvi()
-            fontes = ' && '.join(
-                f'source "{pasta}/{p}/share/{p}/package.bash"'
+            # COLCON_CURRENT_PREFIX: vale também para um ~/install copiado de
+            # outra pasta (ver abrir_interface.sh).
+            fontes = '; '.join(
+                f'COLCON_CURRENT_PREFIX="{pasta}/{p}" source "{pasta}/{p}/share/{p}/package.bash"'
                 for p in ('covvi_interfaces', 'covvi_hand_driver'))
             cmd = ['bash', '-c', f'{fontes} >/dev/null 2>&1; exec "$@"', 'covvi'] + cmd
         return cmd
