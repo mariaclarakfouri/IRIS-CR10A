@@ -47,6 +47,15 @@ else
     echo "Nada mudou desde a última compilação: abrindo direto."
 fi
 source install/setup.bash
+# Mão COVVI (aba Prótese): o driver e as mensagens moram no workspace do
+# cr10twin (~/install, ou IRIS_COVVI_WS). Carrega só esses dois pacotes, e só
+# se existirem; sem eles a interface abre normal e a aba avisa.
+COVVI_WS="${IRIS_COVVI_WS:-$HOME/install}"
+for pacote in covvi_interfaces covvi_hand_driver; do
+    if [ -f "$COVVI_WS/$pacote/share/$pacote/package.bash" ]; then
+        source "$COVVI_WS/$pacote/share/$pacote/package.bash"
+    fi
+done
 
 # Segurança de rede: o ROS 2 (DDS) só conversa dentro deste computador.
 # Sem isso, outro computador na mesma rede rodando ROS 2 no mesmo

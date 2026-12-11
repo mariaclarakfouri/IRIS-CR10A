@@ -579,6 +579,11 @@ class JanelaPrincipal(QWidget):
     def closeEvent(self, event):
         self.log('Interface encerrada.')
         self.salvar_config()
+        for m in self._paginas:
+            try:
+                m.ao_fechar()
+            except Exception as e:      # um módulo com erro não impede o fechamento
+                self.log(f'Erro ao fechar {m.NOME}: {e}', 'ERROR')
         super().closeEvent(event)
 
     # ==================================================================

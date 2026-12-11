@@ -12,8 +12,9 @@ do tampo da mesa, em algum momento, o movimento é recusado e nada é enviado ao
 robô. O drag mode (mover com a mão) não passa por aqui.
 
 Célula de carga na ponta (como no cr10twin): o plano da mesa não para a
-ferramenta. Um movimento que desce abaixo dele vai normal até o plano e, dali,
-por ServoJ com a ponta a no máximo 0,5 mm/s, vigiando a força da célula: na
+ferramenta. Um movimento que desce até perto dele vai normal até o acoplador
+ficar a 60 mm do vidro e, dali, por ServoJ, vigiando a força da célula: a no
+máximo 2 mm/s até 28,19 mm do vidro (o plano da mesa) e 0,5 mm/s abaixo. Na
 primeira leitura acima de 0,12 N o robô para, confirma o toque parado e avisa
 "mesa encontrada"; acima de 15 N cancela. Sem leitura da célula, não desce.
 """
@@ -35,10 +36,11 @@ from std_msgs.msg import String
 import numpy as np
 from std_srvs.srv import SetBool, Trigger
 
-from dobot_gui.seguranca import (CONTATO_AMOSTRAS, CONTATO_CONFIRMA_S, CONTATO_FALSOS_MAX,
+from dobot_gui.seguranca import (ACOPLADOR_ATE_VIDRO_MM, CONTATO_AMOSTRAS, CONTATO_CONFIRMA_S, CONTATO_FALSOS_MAX,
                                  CONTATO_N, DESCIDA_CELULA_MM, FERRAMENTA_PATH,
                                  FORCA_ABORTA_N, NOME_EXPERIMENTO, TOLERANCIA_MM,
-                                 VEL_ZONA_LENTA_MM_S, VerificadorCampo, eh_celula,
+                                 VEL_ZONA_LENTA_MM_S, VEL_ZONA_MEDIA_MM_S, VerificadorCampo,
+                                 ZONA_MEDIA_ACIMA_MM, eh_celula,
                                  ler_ferramenta_na_ponta, medidas_da_ferramenta)
 from dobot_interfaces.action import MoveJoint
 from dobot_interfaces.msg import EstadoJuntas
@@ -343,7 +345,8 @@ class DobotActionServer(Node):
             return True, ''
         if prof.max() > prof[0] + 0.2:
             return False, ('NÃO É SEGURO descer mais: a célula de carga está encostada na mesa '
-                           f'(achada a {self._contato:.1f} mm abaixo do plano da mesa). Suba o '
+                           f'(acoplador a {ACOPLADOR_ATE_VIDRO_MM - self._contato:.1f} mm do '
+                           'vidro). Suba o '
                            'robô antes de descer de novo. Movimento recusado; o robô não se '
                            'mexeu.')
         return True, ''
@@ -377,7 +380,8 @@ class DobotActionServer(Node):
         if v is None or not v.celula or inicio is None:
             return None
         qs = np.asarray(v.caminho(inicio, alvo), float)
-        prof = v.profundidade_zona(qs)
+        # Zona = a faixa média e a lenta: o acoplador a menos de 60 mm do vidro.
+        prof = v.profundidade_zona(qs) + ZONA_MEDIA_ACIMA_MM
         if not (prof > 0).any():
             return None
         if prof.max() <= max(prof[0], 0.0) + 0.2:
@@ -389,7 +393,7 @@ class DobotActionServer(Node):
         a, b = qs[i - 1], qs[i]
         for _ in range(12):
             m = (a + b) / 2
-            if v.profundidade_zona([m])[0] > 0:
+            if v.profundidade_zona([m])[0] + ZONA_MEDIA_ACIMA_MM > 0:
                 b = m
             else:
                 a = m
@@ -408,7 +412,7 @@ class DobotActionServer(Node):
         """Vai normal até o plano da mesa e desce devagar dali até `alvo`, vigiando
         a célula. `avisar(texto)`: progresso. Devolve (ok, mensagem)."""
         if plano['q_entrada'] is not None:
-            avisar('Indo até o plano da mesa...')
+            avisar('Indo até perto da mesa...')
             cmd, motivo = self._movj(plano['q_entrada'], area=area)
             if cmd is None:
                 return False, motivo
@@ -420,20 +424,23 @@ class DobotActionServer(Node):
             if saida != 'ok':
                 return False, {'estop': 'Movimento abortado: PARADA DE EMERGÊNCIA acionada.',
                                'parado': self._motivo_parada or 'Movimento parado pelo usuário.'
-                               }.get(saida, f'O robô não chegou ao plano da mesa (faltavam '
-                                            f'{faltam:.1f}°).')
+                               }.get(saida, f'O robô não chegou ao começo da descida lenta '
+                                            f'(faltavam {faltam:.1f}°).')
             time.sleep(JANELA_BASE_FORCA_S)       # parado: a força de agora vira a base
         self._ultimo_alvo = None
-        avisar(f'Descendo devagar ({VEL_ZONA_LENTA_MM_S} mm/s) procurando a mesa...')
+        avisar(f'Descendo devagar ({VEL_ZONA_MEDIA_MM_S} e depois {VEL_ZONA_LENTA_MM_S} mm/s) '
+               'procurando a mesa...')
         resultado, texto = self._descer_devagar(plano['qs'], geracao)
         if resultado == 'contato':
             q = self._read_angles()
             prof = (float(self._seguranca.profundidade_zona([q])[0]) if q is not None
                     else float('nan'))
             self._contato = prof if math.isfinite(prof) else 0.0
-            aviso = (f'Mesa encontrada: a célula de carga sentiu {texto} com a ferramenta a '
-                     f'{prof:.1f} mm abaixo do plano da mesa. O robô parou ali; daqui ele só '
-                     'sobe ou anda sem descer.')
+            # Do acoplador ao vidro = o tamanho da ponteira que encostou.
+            ponteira = ACOPLADOR_ATE_VIDRO_MM - prof
+            aviso = (f'Mesa encontrada: a célula de carga sentiu {texto} com o acoplador a '
+                     f'{ponteira:.1f} mm do vidro (é o tamanho da ponteira, mais ou menos). O '
+                     'robô parou ali; daqui ele só sobe ou anda sem descer.')
             self.get_logger().warn(aviso)
             self.aviso_pub.publish(String(data=aviso))
             return True, aviso
@@ -443,7 +450,8 @@ class DobotActionServer(Node):
 
     def _descer_devagar(self, qs, geracao):
         """Percorre o caminho `qs` (ângulos, o mesmo do MovJ) por ServoJ, com a
-        ferramenta a no máximo VEL_ZONA_LENTA_MM_S, vigiando a célula a cada passo.
+        ferramenta a no máximo VEL_ZONA_MEDIA_MM_S acima do plano da mesa e
+        VEL_ZONA_LENTA_MM_S abaixo dele, vigiando a célula a cada passo.
         Devolve (resultado, texto): 'ok', 'contato' (texto = a força), 'forca',
         'sem_celula', 'falsos', 'parado', 'estop' ou 'erro'."""
         v = self._seguranca
@@ -457,14 +465,17 @@ class DobotActionServer(Node):
         anda = np.maximum(np.linalg.norm(np.diff(pts, axis=0), axis=2).max(axis=1),
                           np.linalg.norm(np.diff(flange, axis=0), axis=1))
         gira = np.abs(np.diff(qs, axis=0)).max(axis=1)
+        prof = v.profundidade_zona(qs)
+        vel = np.where(np.maximum(prof[:-1], prof[1:]) > -0.5,
+                       VEL_ZONA_LENTA_MM_S, VEL_ZONA_MEDIA_MM_S)
         t_acum = np.concatenate([[0.0], np.cumsum(np.maximum(
-            anda / VEL_ZONA_LENTA_MM_S, gira / VEL_JUNTA_LENTA_GRAUS_S))])
+            anda / vel, gira / VEL_JUNTA_LENTA_GRAUS_S))])
         base = self._forca_base()
         if base is None:
-            return 'sem_celula', ('NÃO É SEGURO descer abaixo do plano da mesa: a célula de '
+            return 'sem_celula', ('NÃO É SEGURO descer perto da mesa: a célula de '
                                   'carga não está mandando leitura, e sem ela o robô não '
                                   'sente a mesa. Confira a célula (aba Célula de Carga). O '
-                                  'robô parou no plano da mesa.')
+                                  'robô parou com o acoplador a ~60 mm do vidro.')
         tempo, falsos = 0.0, 0
         proximo = time.monotonic()
         while True:
@@ -577,8 +588,9 @@ class DobotActionServer(Node):
                 f'Segurança: campo de trabalho calculado carregado (chão {campo.chao_z:.0f} mm, '
                 f'topo {campo.teto_z:.0f} mm, mesa {novo.mesa_z:.1f} mm). Ferramenta na ponta: '
                 f'{f["nome"]} ({comprimento:.1f} mm, raio {raio:.0f} mm).'
-                + (f' Célula de carga: abaixo do plano da mesa (até {DESCIDA_CELULA_MM:.1f} mm) '
-                   f'desce a {VEL_ZONA_LENTA_MM_S} mm/s e para pela força.'
+                + (f' Célula de carga: perto da mesa desce a {VEL_ZONA_MEDIA_MM_S} e depois '
+                   f'{VEL_ZONA_LENTA_MM_S} mm/s (até {DESCIDA_CELULA_MM:.1f} mm abaixo do plano) '
+                   'e para pela força.'
                    if novo.celula else ''))
 
     def _verificar_com_ferramenta(self, inicio, alvo, experimento):
@@ -928,7 +940,7 @@ class DobotActionServer(Node):
         v_max, a_max, motivo = area
         v = VEL_SAINDO_ZONA_PCT if v_max is None else min(v_max, VEL_SAINDO_ZONA_PCT)
         a = VEL_SAINDO_ZONA_PCT if a_max is None else min(a_max, VEL_SAINDO_ZONA_PCT)
-        texto = 'a célula de carga está abaixo do plano da mesa'
+        texto = 'a célula de carga está perto da mesa (a menos de 60 mm)'
         return v, a, (f'{motivo}; {texto}' if motivo else texto)
 
     def get_joints_callback(self, request, response):
@@ -1157,8 +1169,9 @@ class DobotActionServer(Node):
             self._descida = threading.Thread(target=descer, daemon=True)
             self._descida.start()
             response.success = True
-            response.message = (f'Abaixo do plano da mesa: descendo devagar '
-                                f'({VEL_ZONA_LENTA_MM_S} mm/s) até a célula sentir a mesa.')
+            response.message = (f'Perto da mesa: descendo devagar ({VEL_ZONA_MEDIA_MM_S} e '
+                                f'depois {VEL_ZONA_LENTA_MM_S} mm/s) até a célula sentir '
+                                'a mesa.')
             return response
 
         t0 = time.time()

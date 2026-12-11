@@ -84,6 +84,15 @@ NOME_CELULA = 'Célula de carga FA7155'
 ACOPLADOR_ATE_VIDRO_MM = 28.19
 FOLGA_ACOPLADOR_MM = 2.0       # a ferramenta para antes de o acoplador encostar no vidro
 DESCIDA_CELULA_MM = ACOPLADOR_ATE_VIDRO_MM - FOLGA_ACOPLADOR_MM
+# Duas faixas antes da mesa, como a descida do cr10twin (freia antes, rasteja no fim),
+# com a força vigiada nas duas: assim uma ponteira de até ~60 mm, de qualquer
+# tamanho, encosta devagar sem precisar medir (decisão dela, 11/12/2026).
+#   acoplador a mais de ACOPLADOR_ZONA_MEDIA_MM do vidro   velocidade normal
+#   de ACOPLADOR_ZONA_MEDIA_MM até ACOPLADOR_ATE_VIDRO_MM  VEL_ZONA_MEDIA_MM_S
+#   abaixo disso (o plano da mesa de antes)               VEL_ZONA_LENTA_MM_S
+ACOPLADOR_ZONA_MEDIA_MM = 60.0
+ZONA_MEDIA_ACIMA_MM = ACOPLADOR_ZONA_MEDIA_MM - ACOPLADOR_ATE_VIDRO_MM   # acima do plano
+VEL_ZONA_MEDIA_MM_S = 2.0      # toque de ponteira rígida a ~5–6 N (< 15 N)
 # Números do cr10twin (touch_pack: constants.py e explorer_constants.py):
 VEL_ZONA_LENTA_MM_S = 0.5      # _DESCEND_CONTACT_V_MAX_MS: teto da aproximação até o contato
 CONTATO_N = 0.12               # CONTACT_ON_N: acima disto (|força| desde a entrada na zona) = tocou

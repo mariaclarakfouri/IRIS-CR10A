@@ -501,6 +501,11 @@ def make_icon(kind, color='#ffffff', size=16):
     elif kind == 'tool':      # Ferramentas: chave de boca
         linha(3, 13, 9.2, 6.8)
         painter.drawArc(QRectF(7.5, 2, 7, 7), -135 * 16, 270 * 16)
+    elif kind == 'mao':       # Prótese: palma e quatro dedos, polegar de lado
+        painter.drawRoundedRect(QRectF(4.5, 8, 8, 6.5), 2.5, 2.5)
+        for x, topo in ((5.5, 4.5), (7.5, 2.5), (9.5, 2.5), (11.5, 4)):
+            linha(x, topo, x, 8.5)
+        linha(4.5, 11, 2.5, 8)
     elif kind == 'cadeado':   # Gerenciamento: área com senha
         painter.drawRoundedRect(QRectF(3, 7, 10, 7.5), 1.5, 1.5)
         painter.drawArc(QRectF(5, 2, 6, 8), 0, 180 * 16)

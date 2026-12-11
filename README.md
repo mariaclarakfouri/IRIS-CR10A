@@ -29,6 +29,24 @@ A base da interface:
   drag mode pelo botão do braço. Fica na barra de cima e no cartão da home. Só no robô real.
 - **Parar movimento** e **EMERGÊNCIA**.
 - **Célula de Carga** (FA7155): força e momento ao vivo em gráfico e tara.
+- **Prótese** (mão COVVI): tudo o que o cr10twin controla na mão real. Só conecta com a
+  **Mão COVVI** escolhida como ferramenta na ponta (aba Campo do Experimento); trocar de
+  ferramenta com a mão conectada desliga a mão. **Conectar** sobe o
+  driver da COVVI (`covvi_hand_driver`) com o IP da mão, liga o canal ECI e a energia (LED
+  azul); um vigia confere o driver a cada 2 s e, se ele cair, tenta de novo depois de 15 s.
+  **Desconectar** (e fechar a interface) corta a energia esperando a resposta e encerra o
+  driver. Barras dos cinco dedos e da rotação do polegar em graus (0–90°, rotação 0–60°),
+  enviadas 60 ms depois de a barra parar, com a velocidade da mão (15–100%); **Abrir**,
+  **Apontar** e **Fechar**; as 14 pegadas de fábrica da COVVI e os gestos do cr10twin;
+  **Parar dedos**. **Sequência de movimentos**: grave a posição das barras como Mov 1,
+  Mov 2, Mov 3… (nome e pausa editáveis, Subir/Descer, Regravar, Ir para, Apagar) e
+  **Rodar sequência** leva a mão de uma a outra, na ordem, quantas repetições quiser: espera
+  cada posição ser alcançada (a até 4°, pela posição medida; no máximo 8 s, para o caso de
+  um dedo segurar algo) e depois a pausa da linha. **Parar sequência** para também os dedos;
+  a sequência fica salva nas configurações. A tabela de sensores mostra, por dedo, a posição medida, o toque, a
+  corrente do motor e o estado, e embaixo a pegada atual, temperatura, umidade, bateria e
+  orientação. Os pacotes da COVVI ficam no workspace do cr10twin (`~/install`, ou a pasta
+  em `IRIS_COVVI_WS`); o `abrir_interface.sh` carrega só esses dois.
 - **Robô 3D**: o CR10A em 3D seguindo o robô em tempo real, com a ferramenta que estiver na
   ponta. O botão **Comandar o real pelo 3D** (no gêmeo: "Comandar o gêmeo pelo 3D") mostra um
   robô-alvo translúcido: arraste uma peça dele ou digite os ângulos. A cada mudança, o caminho
@@ -148,17 +166,22 @@ A base da interface:
   áreas ficam em `AREAS_VELOCIDADE` (`dobot_gui/seguranca.py`).
   **Célula de carga na ponta — a mesa achada pela força** (como no cr10twin): com a célula
   escolhida como ferramenta, o plano da mesa não para a ferramenta (o resto do robô continua
-  parando nele). Um movimento que desce abaixo do plano vai normal até ele e, dali, o servidor
-  manda o caminho aos poucos por ServoJ (30 ms), com a ferramenta a no máximo **0,5 mm/s**,
-  vigiando `/celula/wrench`: a força conta a partir da que havia ao começar a descer; na
-  primeira leitura acima de **0,12 N** o robô para, confirma o toque parado (3 leituras em até
-  1 s) e avisa "Mesa encontrada" com a profundidade; acima de **15 N** cancela. Daí ele só sobe
-  ou anda sem descer (subir ou andar dentro da zona vai a 1%); 1 mm acima do toque, libera.
+  parando nele). Um movimento que chega perto da mesa vai normal até o acoplador ficar a
+  **60 mm** do vidro e, dali, o servidor manda o caminho aos poucos por ServoJ (30 ms),
+  vigiando `/celula/wrench`: a no máximo **2 mm/s** até 28,19 mm do vidro (o plano da mesa) e
+  **0,5 mm/s** abaixo, como a descida do cr10twin (freia antes, rasteja no fim). Assim qualquer
+  ponteira de até ~60 mm encosta devagar, sem precisar medir. A força conta a partir da que
+  havia ao começar a descer; na primeira leitura acima de **0,12 N** o robô para, confirma o
+  toque parado (3 leituras em até 1 s) e avisa "Mesa encontrada" com a distância do acoplador
+  ao vidro (o tamanho da ponteira); acima de **15 N** cancela. Daí ele só sobe ou anda sem
+  descer (subir ou andar a menos de 60 mm do vidro vai a 1%); 1 mm acima do toque, libera.
+  Ponteira com mais de 60 mm encostaria antes, na velocidade normal.
   A ferramenta desce no máximo **26,19 mm** abaixo do plano: com a célula sem ponta, no plano
   da mesa, o acoplador fica a 28,19 mm do vidro (medido em 11/12/2026), menos 2 mm de folga.
-  Sem leitura da célula, não desce abaixo do plano. No drag mode o plano continua parando a
+  Sem leitura da célula, para a 60 mm do vidro. No drag mode o plano continua parando a
   célula. Os números ficam em `dobot_gui/seguranca.py` (`ACOPLADOR_ATE_VIDRO_MM`,
-  `VEL_ZONA_LENTA_MM_S`, `CONTATO_N`, `FORCA_ABORTA_N`).
+  `ACOPLADOR_ZONA_MEDIA_MM`, `VEL_ZONA_MEDIA_MM_S`, `VEL_ZONA_LENTA_MM_S`, `CONTATO_N`,
+  `FORCA_ABORTA_N`).
 - **Registro** de tudo o que foi feito.
 - **Gêmeo virtual** do CR10A no Gazebo: no modo simulação, os comandos movem só o gêmeo, e
   o robô real não é tocado; no modo real, o gêmeo segue o robô.
@@ -215,6 +238,10 @@ iris gemeo     # abre no gêmeo virtual
 
 Sem o comando, `./abrir_interface.sh gemeo` (na pasta do projeto) faz o mesmo.
 
+A aba **Prótese** usa os pacotes `covvi_interfaces` e `covvi_hand_driver` da COVVI, que vêm
+do workspace do cr10twin (`~/install`). Se estiverem em outra pasta, defina `IRIS_COVVI_WS`.
+Sem eles, a interface abre normalmente e a aba avisa.
+
 ---
 
 ## Estrutura
@@ -267,6 +294,9 @@ O manual da célula de carga FA7155 (protocolo Modbus RTU) vem com o sensor, do 
   no gêmeo e no Robô 3D, e a leitura do protocolo da FA7155: baseadas no mesmo
   [cr10twin](https://github.com/Martins-Lucaas/cr10twin). Detalhes em
   [`src/dobot_celula/NOTICE.txt`](src/dobot_celula/NOTICE.txt).
+- **Prótese** — a conexão com a mão COVVI (driver, canal ECI, energia, vigia), a conversão
+  de graus para a escala ECI, as poses e as pegadas: baseadas no mesmo
+  [cr10twin](https://github.com/Martins-Lucaas/cr10twin) (`touch_pack/gui_hand.py`).
 
 ---
 

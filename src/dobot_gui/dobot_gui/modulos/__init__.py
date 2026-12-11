@@ -9,10 +9,11 @@ from .celula_carga import CelulaCarga
 from .controle_juntas import ControleJuntas
 from .estabilidade import Estabilidade
 from .ferramentas import Ferramentas
+from .protese import Protese
 from .registro import Registro
 from .robo_3d import Robo3D
 
-MODULOS = [ControleJuntas, CelulaCarga, Ferramentas, CampoTrabalho, CampoExperimento,
+MODULOS = [ControleJuntas, CelulaCarga, Protese, Ferramentas, CampoTrabalho, CampoExperimento,
            Estabilidade, Robo3D]
 
 # Estes ficam dentro da aba Gerenciamento, que pede senha: mexem nos parâmetros

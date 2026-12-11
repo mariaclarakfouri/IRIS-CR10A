@@ -62,6 +62,9 @@ class Modulo(QWidget):
     def ao_ler_juntas(self, juntas, robo_parado):
         """Chamado a cada leitura da posição do robô (graus)."""
 
+    def ao_fechar(self):
+        """Chamado quando a interface fecha (ex.: desligar um equipamento)."""
+
     # --- comum ---
 
     def definir_movimento_habilitado(self, habilitado):
