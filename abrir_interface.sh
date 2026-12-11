@@ -50,19 +50,25 @@ source install/setup.bash
 # Mão COVVI (aba Prótese): o driver e as mensagens moram no workspace do
 # cr10twin (~/install, ou IRIS_COVVI_WS). Carrega só esses dois pacotes, e só
 # se existirem; sem eles a interface abre normal e a aba avisa.
-# COLCON_CURRENT_PREFIX diz aos scripts da COVVI onde eles estão DE FATO: sem
-# isso, eles procuram a pasta onde foram compilados, e um ~/install copiado de
-# outro lugar (ex.: compilado em ~/RoboticArm/install) não carrega. E, se mesmo
-# assim falhar, só avisa: a COVVI nunca impede a interface de abrir.
+# Aponta direto para as pastas de cada pacote, sem os scripts de ambiente do
+# colcon: um ~/install copiado de outro lugar (ex.: compilado em
+# ~/RoboticArm/install) pode ter esses scripts apontando para a pasta antiga, ou
+# nem tê-los, e mesmo assim os pacotes funcionam.
 COVVI_WS="${IRIS_COVVI_WS:-$HOME/install}"
 for pacote in covvi_interfaces covvi_hand_driver; do
-    if [ -f "$COVVI_WS/$pacote/share/$pacote/package.bash" ]; then
-        if ! COLCON_CURRENT_PREFIX="$COVVI_WS/$pacote" \
-                source "$COVVI_WS/$pacote/share/$pacote/package.bash"; then
-            echo "Aviso: não deu para carregar $pacote de $COVVI_WS (aba Prótese sem a mão)."
-        fi
-        unset COLCON_CURRENT_PREFIX
+    P="$COVVI_WS/$pacote"
+    if [ ! -d "$P" ]; then
+        continue
     fi
+    export AMENT_PREFIX_PATH="$P${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
+    if [ -d "$P/lib" ]; then
+        export LD_LIBRARY_PATH="$P/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    for py in "$P"/lib/python3*/site-packages "$P"/local/lib/python3*/dist-packages; do
+        if [ -d "$py" ]; then
+            export PYTHONPATH="$py${PYTHONPATH:+:$PYTHONPATH}"
+        fi
+    done
 done
 
 # Segurança de rede: o ROS 2 (DDS) só conversa dentro deste computador.

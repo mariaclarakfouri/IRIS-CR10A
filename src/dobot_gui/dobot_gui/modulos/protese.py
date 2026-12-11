@@ -195,6 +195,31 @@ def _pasta_covvi():
     return os.path.expanduser(os.environ.get('IRIS_COVVI_WS', '~/install'))
 
 
+def ambiente_covvi(base):
+    """Ambiente do driver. Se a interface foi aberta sem o abrir_interface.sh,
+    aponta direto para as pastas dos pacotes da COVVI (o mesmo que o script faz,
+    sem depender dos scripts de ambiente do colcon)."""
+    env = dict(base)
+    if 'covvi_hand_driver' in env.get('AMENT_PREFIX_PATH', ''):
+        return env
+    import glob
+
+    def antes(var, valor):
+        env[var] = valor + (':' + env[var] if env.get(var) else '')
+
+    for pacote in ('covvi_interfaces', 'covvi_hand_driver'):
+        p = os.path.join(_pasta_covvi(), pacote)
+        if not os.path.isdir(p):
+            continue
+        antes('AMENT_PREFIX_PATH', p)
+        if os.path.isdir(os.path.join(p, 'lib')):
+            antes('LD_LIBRARY_PATH', os.path.join(p, 'lib'))
+        for py in (glob.glob(os.path.join(p, 'lib', 'python3*', 'site-packages'))
+                   + glob.glob(os.path.join(p, 'local', 'lib', 'python3*', 'dist-packages'))):
+            antes('PYTHONPATH', py)
+    return env
+
+
 class DriverCovvi:
     """O processo do `covvi_hand_driver server <IP>` (sem nada de tela)."""
 
@@ -211,22 +236,13 @@ class DriverCovvi:
         nome = partes[1] if len(partes) > 1 else 'server'
         cmd = ['ros2', 'run', 'covvi_hand_driver', 'server', ip, '--ros-args',
                '--remap', f'__ns:={ns}', '--remap', f'__name:={nome}']
-        if 'covvi_hand_driver' not in os.environ.get('AMENT_PREFIX_PATH', ''):
-            # Aberta sem o abrir_interface.sh: carrega só os pacotes da COVVI
-            # no processo do driver.
-            pasta = _pasta_covvi()
-            # COLCON_CURRENT_PREFIX: vale também para um ~/install copiado de
-            # outra pasta (ver abrir_interface.sh).
-            fontes = '; '.join(
-                f'COLCON_CURRENT_PREFIX="{pasta}/{p}" source "{pasta}/{p}/share/{p}/package.bash"'
-                for p in ('covvi_interfaces', 'covvi_hand_driver'))
-            cmd = ['bash', '-c', f'{fontes} >/dev/null 2>&1; exec "$@"', 'covvi'] + cmd
         return cmd
 
     def iniciar(self, ip, prefixo):
         self.saida.clear()
         self.proc = subprocess.Popen(self.comando(ip, prefixo), stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
+                                     stderr=subprocess.STDOUT, start_new_session=True,
+                                     env=ambiente_covvi(os.environ))
         threading.Thread(target=self._ler_saida, args=(self.proc,), daemon=True,
                          name='covvi-driver-saida').start()
 
