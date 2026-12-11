@@ -220,6 +220,17 @@ def ambiente_covvi(base):
     return env
 
 
+def explicar_falha(motivo):
+    """Texto para a tela a partir do motivo da falha do driver."""
+    if "No module named 'eci'" in motivo:
+        return ('Falta neste computador a biblioteca eci da COVVI, que o driver da mão usa '
+                '(No module named \'eci\'). Ela precisa estar instalada no Python do sistema.')
+    if 'No module named' in motivo:
+        return f'Falta uma biblioteca Python que o driver da mão usa: {motivo}'
+    return ('Confira o IP, se a caixa ECI está ligada e no mesmo cabo de rede'
+            + (f'. Mensagem do driver: {motivo}' if motivo else '.'))
+
+
 class DriverCovvi:
     """O processo do `covvi_hand_driver server <IP>` (sem nada de tela)."""
 
@@ -257,6 +268,20 @@ class DriverCovvi:
 
     def ultima_linha(self):
         return self.saida[-1] if self.saida else ''
+
+    def motivo(self):
+        """A linha da saída do driver que explica o erro: a última com "Error"
+        ou "Exception" (o fim do traceback), senão a última que não seja o aviso
+        genérico do ros2 run."""
+        linhas = list(self.saida)
+        for linha in reversed(linhas):
+            if 'Error' in linha or 'Exception' in linha:
+                return linha.strip()
+        for linha in reversed(linhas):
+            if not linha.startswith('[ros2run]'):
+                return linha.strip()
+        return linhas[-1].strip() if linhas else ''
+
 
     def encerrar(self):
         """SIGINT (o driver corta a energia e solta a caixa ECI), depois
@@ -671,6 +696,7 @@ class Protese(Modulo):
                           'iris.', 'erro')
             return
         self._deve_estar_vivo = True
+        self._subindo = True             # até _driver_subiu, quem confere é ele
         self._dados.clear()
         self._vigia.start()
         self._mostrar(f'Iniciando o driver da mão em {ip}…', 'info')
@@ -679,17 +705,17 @@ class Protese(Modulo):
         QTimer.singleShot(ESPERA_DRIVER_MS, self._driver_subiu)
 
     def _driver_subiu(self):
+        self._subindo = False
         if not self._deve_estar_vivo or self._desligando:
             return
         if not self.driver.vivo():
-            ultima = self.driver.ultima_linha()
+            motivo = self.driver.motivo()
             self._deve_estar_vivo = False
             self._vigia.stop()
+            self._timer_reconecta.stop()
             self.driver.encerrar()
-            self._mostrar('O driver da mão não subiu. Confira o IP, se a caixa ECI está '
-                          'ligada e no mesmo cabo de rede' +
-                          (f'. Última mensagem do driver: {ultima}' if ultima else '.'), 'erro')
-            self._registrar(f'o driver da mão não subiu ({ultima or "sem mensagem"}).',
+            self._mostrar('O driver da mão não subiu. ' + explicar_falha(motivo), 'erro')
+            self._registrar(f'o driver da mão não subiu ({motivo or "sem mensagem"}).',
                             'ERROR')
             self._atualizar_estado()
             return
@@ -823,14 +849,14 @@ class Protese(Modulo):
         return False
 
     def _vigiar(self):
-        if not self._deve_estar_vivo or self._desligando:
+        if not self._deve_estar_vivo or self._desligando or getattr(self, '_subindo', False):
             return
         if self.driver.proc is not None and not self.driver.vivo():
             self._driver_caiu()
 
     def _driver_caiu(self):
         self._seq_parar()
-        ultima = self.driver.ultima_linha()
+        ultima = self.driver.motivo()
         self.driver.proc = None
         self._vigia.stop()
         self._eci = self._energia = self._tempo_real = False
