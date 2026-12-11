@@ -98,6 +98,7 @@ DESLIGAR_ESPERA_S = 3.0
 LEITURA_VELHA_S = 1.0
 ATUALIZA_TELA_MS = 200
 CONFERE_ENERGIA_MS = 1500    # depois de ligar a energia, pergunta à caixa ECI se ligou
+CONFERE_LIMITE_MS = 5000     # sem resposta nesse tempo, avisa (em vez de esperar para sempre)
 # Tudo o que o driver escreve, da última conexão (para descobrir o que houve).
 LOG_DRIVER = os.path.join(os.path.dirname(SETTINGS_PATH), 'covvi_driver.log')
 
@@ -807,10 +808,19 @@ class Protese(Modulo):
             except Exception:
                 anotar(nome, None)
 
+        def sem_resposta():
+            with trava:
+                if avisado:
+                    return
+                avisado.append(True)
+                faltam = {n: None for n in perguntas if n not in respostas}
+            self.conferido.emit({**respostas, **faltam, 'sem_resposta': True})
+
         for nome in perguntas:
             req = getattr(self._srv, nome).Request()
             if not self._chamar(nome, req, lambda f, n=nome: resposta(n, f)):
                 anotar(nome, None)
+        QTimer.singleShot(CONFERE_LIMITE_MS, sem_resposta)
 
     def _ao_conferir(self, r):
         if not (self._eci and self._energia):
@@ -831,12 +841,12 @@ class Protese(Modulo):
                      'desligada/ligada" de novo; se continuar, desconecte, desligue e ligue a '
                      'caixa ECI e conecte outra vez.')
         elif None in (eci, mao, energia):
-            texto = ('A caixa ECI não respondeu à conferência; se o LED azul não acender, '
-                     'desconecte e conecte de novo.')
-            self._mostrar(texto, 'aviso')
-            self._registrar(f'conferência da mão sem resposta: {r}.', 'WARN')
-            self._atualizar_estado()
-            return
+            self._conferencia = {'eci': eci is True, 'mao': mao is True,
+                                 'energia': energia is True}
+            texto = (f'A caixa ECI não respondeu em {CONFERE_LIMITE_MS // 1000} s se a mão '
+                     'ligou: o driver está conectado, mas a caixa ou a mão não estão respondendo. '
+                     'Confira os LEDs da mão e da caixa; desconecte, desligue e ligue a caixa '
+                     'ECI e conecte de novo.')
         else:
             self._mostrar('Mão conectada e ligada: a caixa ECI confirma (LED azul aceso).', 'ok')
             self._registrar('mão COVVI conectada e ligada (confirmado pela caixa ECI).')
