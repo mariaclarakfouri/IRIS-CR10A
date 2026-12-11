@@ -146,6 +146,19 @@ A base da interface:
   estabilidade; ali a velocidade e a aceleração ficam em no máximo **30%**. Se qualquer parte
   do caminho passa por essa área, o movimento inteiro vai a 30%, e a interface avisa. As
   áreas ficam em `AREAS_VELOCIDADE` (`dobot_gui/seguranca.py`).
+  **Célula de carga na ponta — a mesa achada pela força** (como no cr10twin): com a célula
+  escolhida como ferramenta, o plano da mesa não para a ferramenta (o resto do robô continua
+  parando nele). Um movimento que desce abaixo do plano vai normal até ele e, dali, o servidor
+  manda o caminho aos poucos por ServoJ (30 ms), com a ferramenta a no máximo **0,5 mm/s**,
+  vigiando `/celula/wrench`: a força conta a partir da que havia ao começar a descer; na
+  primeira leitura acima de **0,12 N** o robô para, confirma o toque parado (3 leituras em até
+  1 s) e avisa "Mesa encontrada" com a profundidade; acima de **15 N** cancela. Daí ele só sobe
+  ou anda sem descer (subir ou andar dentro da zona vai a 1%); 1 mm acima do toque, libera.
+  A ferramenta desce no máximo **26,19 mm** abaixo do plano: com a célula sem ponta, no plano
+  da mesa, o acoplador fica a 28,19 mm do vidro (medido em 11/12/2026), menos 2 mm de folga.
+  Sem leitura da célula, não desce abaixo do plano. No drag mode o plano continua parando a
+  célula. Os números ficam em `dobot_gui/seguranca.py` (`ACOPLADOR_ATE_VIDRO_MM`,
+  `VEL_ZONA_LENTA_MM_S`, `CONTATO_N`, `FORCA_ABORTA_N`).
 - **Registro** de tudo o que foi feito.
 - **Gêmeo virtual** do CR10A no Gazebo: no modo simulação, os comandos movem só o gêmeo, e
   o robô real não é tocado; no modo real, o gêmeo segue o robô.

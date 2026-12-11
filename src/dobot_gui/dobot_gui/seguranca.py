@@ -75,6 +75,22 @@ FERRAMENTA_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'ferramenta_na_po
 REGISTROS_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), 'experimentos_registrados.json')
 NOME_NADA = 'Nada (flange)'
 NOME_CELULA = 'Célula de carga FA7155'
+# --- Célula de carga na ponta: a MESA é achada pela força (como no cr10twin) ---
+# Com a célula na ponta, o plano da mesa deixa de parar a ferramenta: a partir dele
+# o robô desce bem devagar e quem para é a célula, ao sentir a mesa (a ponta que
+# estiver no acoplador encosta). O resto do robô continua parando no plano da mesa.
+# 11/12/2026, medido por ela com paquímetro: com a célula SEM ponta, parada onde o
+# plano da mesa a parava, a base do acoplador ficava a 28,19 mm do vidro.
+ACOPLADOR_ATE_VIDRO_MM = 28.19
+FOLGA_ACOPLADOR_MM = 2.0       # a ferramenta para antes de o acoplador encostar no vidro
+DESCIDA_CELULA_MM = ACOPLADOR_ATE_VIDRO_MM - FOLGA_ACOPLADOR_MM
+# Números do cr10twin (touch_pack: constants.py e explorer_constants.py):
+VEL_ZONA_LENTA_MM_S = 0.5      # _DESCEND_CONTACT_V_MAX_MS: teto da aproximação até o contato
+CONTATO_N = 0.12               # CONTACT_ON_N: acima disto (|força| desde a entrada na zona) = tocou
+FORCA_ABORTA_N = 15.0          # FORCE_ABORT_LIMIT_N: acima disto, para e cancela
+CONTATO_AMOSTRAS = 3           # _CONTACT_ON_SAMPLES: leituras para confirmar, já parado
+CONTATO_CONFIRMA_S = 1.0       # _CONTACT_CONFIRM_S: espera máxima por elas
+CONTATO_FALSOS_MAX = 8         # _CONTACT_FALSE_MAX: falsos toques antes de desistir
 NOME_MAO_COVVI = 'Mão COVVI (prótese)'
 # Obstáculos do laboratório para o robô INTEIRO: as duas paredes retas criadas
 # no campo de trabalho e o teto. Ficam onde o CORPO do robô chegou na medição sem
@@ -250,8 +266,11 @@ class VerificadorCampo:
 
     def __init__(self, ferramenta_mm=0.0, arquivo=PONTOS_PATH, urdf=None,
                  arquivo_cortes=CORTES_PATH, arquivo_limites=LIMITES_EXP_PATH,
-                 raio_ferramenta_mm=None):
+                 raio_ferramenta_mm=None, celula=False):
         self.arquivo_limites = arquivo_limites
+        # Célula de carga na ponta: a ferramenta pode descer até DESCIDA_CELULA_MM
+        # abaixo do plano da mesa (quem para antes é a força: dobot_action_server).
+        self.celula = bool(celula) and float(ferramenta_mm) > 0
         self._marca_limites = None
         self._limites = {}
         self.ferramenta_mm = max(0.0, float(ferramenta_mm))
@@ -434,8 +453,15 @@ class VerificadorCampo:
         fora = np.full(len(qs), -np.inf)
         quem = [''] * len(qs)
         for nome, pts in pecas:
+            celula = self.celula and nome == 'a ponta da ferramenta'
             for i, p in enumerate(pts):
-                d = _fora_mm(campo, p)
+                if celula and p[2] < campo.chao_z:
+                    # Abaixo do chão do campo, a ponta da célula pode ir até
+                    # DESCIDA_CELULA_MM (as paredes valem na altura do chão).
+                    d = max(_fora_mm(campo, (p[0], p[1], campo.chao_z)),
+                            campo.chao_z - DESCIDA_CELULA_MM - p[2])
+                else:
+                    d = _fora_mm(campo, p)
                 if d > fora[i]:
                     fora[i], quem[i] = d, nome
         # O robô INTEIRO contra os obstáculos: a mesa, as paredes retas criadas
@@ -449,7 +475,10 @@ class VerificadorCampo:
                        for nome, n, d in PAREDES]
             limites.append(('bateria no teto|acima dele', W[..., 2] - TETO_MM))
             if self.mesa_z is not None:
-                limites.append(('bateria na mesa|abaixo do tampo', self.mesa_z - W[..., 2]))
+                piso = self.mesa_z
+                if self.celula and link == 'ferramenta':
+                    piso -= DESCIDA_CELULA_MM        # a célula acha a mesa pela força
+                limites.append(('bateria na mesa|abaixo do tampo', piso - W[..., 2]))
             for oque, excesso in limites:                    # (N, M)
                 dmax = excesso.max(axis=1)
                 for i in np.flatnonzero(dmax > fora):
@@ -488,6 +517,23 @@ class VerificadorCampo:
                               self._onde(campo, quem[i], pecas, i, fora) if quem[i] else ''))
         return saida
 
+    def profundidade_zona(self, qs):
+        """(N,) mm: quanto a ferramenta está ABAIXO de onde o plano da mesa a
+        pararia sem a célula (o chão do campo para a ponta, o tampo para o corpo
+        dela). > 0 = dentro da zona lenta, onde só a força para a célula."""
+        qs = np.atleast_2d(np.asarray(qs, float))
+        campo, _erro = self.campo()
+        if campo is None or self.ferramenta_mm <= 0:
+            return np.full(len(qs), -np.inf)
+        flange, eixo = self.fk.flange(qs)
+        ponta = flange + eixo * self.ferramenta_mm
+        prof = campo.chao_z - ponta[:, 2]
+        if self.mesa_z is not None:
+            W = self.fk.pontos_no_mundo(qs, self.ferramenta_mm,
+                                        self.raio_ferramenta_mm)['ferramenta']
+            prof = np.maximum(prof, self.mesa_z - W[..., 2].min(axis=1))
+        return prof
+
     def corpo_fora_do_campo(self, qs, mundo=None):
         """Para cada posição (graus): quanto (mm) a peça do robô que mais passa
         do campo de trabalho passa dele, e o nome dela. Confere o robô INTEIRO
@@ -505,7 +551,14 @@ class VerificadorCampo:
         fora = np.full(len(qs), -np.inf)
         quem = [''] * len(qs)
         for link, W in mundo.items():
-            d = _fora_tabela(campo, tabela, W).max(axis=1)
+            if self.celula and link == 'ferramenta':
+                # Abaixo do chão, a célula pode descer até DESCIDA_CELULA_MM.
+                Wc = W.copy()
+                Wc[..., 2] = np.maximum(W[..., 2], campo.chao_z)
+                d = np.maximum(_fora_tabela(campo, tabela, Wc),
+                               campo.chao_z - DESCIDA_CELULA_MM - W[..., 2]).max(axis=1)
+            else:
+                d = _fora_tabela(campo, tabela, W).max(axis=1)
             for i in np.flatnonzero(d > fora):
                 fora[i], quem[i] = d[i], NOME_DA_PECA.get(link, 'o robô')
         return [(float(fora[i]), quem[i]) for i in range(len(qs))]
@@ -676,6 +729,11 @@ def _ferramenta_ok(f):
     except (TypeError, ValueError):
         return None
     return saida
+
+
+def eh_celula(f):
+    """True se a ferramenta `f` é a célula de carga (a mesa é achada pela força)."""
+    return bool(f) and f.get('nome') == NOME_CELULA
 
 
 def medidas_da_ferramenta(f):

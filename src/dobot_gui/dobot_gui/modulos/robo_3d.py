@@ -35,7 +35,8 @@ from ..constantes import JOINT_MAX, JOINT_MIN, JOINT_NAMES
 from ..robot_view import RobotView
 from ..campo import eh_referencia
 from ..seguranca import (LIMITES_JUNTA, PONTOS_PATH, TOLERANCIA_MM, VerificadorCampo,
-                         altura_da_mesa, ler_pontos, medidas_da_ferramenta, modelo_robo)
+                         altura_da_mesa, eh_celula, ler_pontos, medidas_da_ferramenta,
+                         modelo_robo)
 from ..torque import JUNTAS_TORQUE, MARGEM, ModeloTorque
 from ..tema import COR, make_icon
 from ..widgets import Cartao, rotulo
@@ -316,8 +317,11 @@ class Robo3D(Modulo):
             chave = ferramenta_3d.chave(ferramenta)
             if self._verificador is None or self._verificador[0] != chave:
                 comprimento, raio = medidas_da_ferramenta(ferramenta)
-                self._verificador = (chave, VerificadorCampo(ferramenta_mm=comprimento,
-                                                             raio_ferramenta_mm=raio))
+                # Com a célula de carga, como no servidor: a ferramenta pode descer
+                # abaixo do plano da mesa (lá a mesa é achada pela força).
+                self._verificador = (chave, VerificadorCampo(
+                    ferramenta_mm=comprimento, raio_ferramenta_mm=raio,
+                    celula=eh_celula(ferramenta)))
             return self._verificador[1]
 
     def _conferir(self, ferramenta, inicio, alvo):
