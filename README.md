@@ -31,7 +31,12 @@ A base da interface:
 - **Célula de Carga** (FA7155): força e momento ao vivo em gráfico e tara.
 - **Prótese** (mão COVVI): tudo o que o cr10twin controla na mão real. Só conecta com a
   **Mão COVVI** escolhida como ferramenta na ponta (aba Campo do Experimento); trocar de
-  ferramenta com a mão conectada desliga a mão. **Conectar** sobe o
+  ferramenta com a mão conectada desliga a mão. Para testar a mão sozinha, fora do robô,
+  marque **Mão na bancada**: conecta sem o robô e sem escolher a ferramenta.
+  **Diagnóstico da mão** pergunta à caixa ECI se ela e a mão estão conectadas, ligadas e
+  com erro, a bateria e o erro de cada dedo; depois de ligar a energia, a aba confere com a
+  caixa se a mão ligou de fato. As mensagens do driver ficam em
+  `~/.config/iris/covvi_driver.log`. **Conectar** sobe o
   driver da COVVI (`covvi_hand_driver`) com o IP da mão, liga o canal ECI e a energia (LED
   azul); um vigia confere o driver a cada 2 s e, se ele cair, tenta de novo depois de 15 s.
   **Desconectar** (e fechar a interface) corta a energia esperando a resposta e encerra o

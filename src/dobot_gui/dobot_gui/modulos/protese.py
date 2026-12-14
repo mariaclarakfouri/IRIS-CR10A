@@ -42,6 +42,7 @@ from collections import deque
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QGridLayout,
     QHBoxLayout,
@@ -99,6 +100,24 @@ LEITURA_VELHA_S = 1.0
 ATUALIZA_TELA_MS = 200
 CONFERE_ENERGIA_MS = 1500    # depois de ligar a energia, pergunta à caixa ECI se ligou
 CONFERE_LIMITE_MS = 5000     # sem resposta nesse tempo, avisa (em vez de esperar para sempre)
+DIAGNOSTICO_LIMITE_MS = 6000
+
+# Diagnóstico: (serviço, pergunta na tela, resposta boa). As de erro são boas
+# quando False.
+DIAGNOSTICO_SIM_NAO = (
+    ('GetEciConnected', 'Driver conectado à caixa ECI', True),
+    ('GetEciPowerOn', 'Caixa ECI ligada', True),
+    ('GetEciError', 'Caixa ECI com erro', False),
+    ('GetHandConnected', 'Mão conectada à caixa ECI', True),
+    ('GetHandPowerOn', 'Energia da mão ligada (LED azul)', True),
+    ('GetHandError', 'Mão com erro', False),
+)
+FALHAS_SISTEMA = (('bluetooth_fault', 'falha no bluetooth'), ('spi_error', 'erro SPI'),
+                  ('gateway_error', 'erro no gateway'),
+                  ('humidity_limit', 'umidade acima do limite'),
+                  ('temperature_limit', 'temperatura acima do limite'))
+FALHAS_DEDO = (('position', 'posição'), ('limits', 'limites'), ('motor', 'motor'),
+               ('hall', 'sensor hall'))
 # Tudo o que o driver escreve, da última conexão (para descobrir o que houve).
 LOG_DRIVER = os.path.join(os.path.dirname(SETTINGS_PATH), 'covvi_driver.log')
 
@@ -330,6 +349,7 @@ class Protese(Modulo):
     mensagem = pyqtSignal(str, str)          # (texto, tipo do Alerta) de outras threads
     desligou = pyqtSignal()
     conferido = pyqtSignal(object)           # respostas da caixa ECI sobre a mão
+    diagnosticado = pyqtSignal(object)       # respostas do Diagnóstico da mão
 
     def construir(self):
         self.driver = DriverCovvi()
@@ -351,6 +371,7 @@ class Protese(Modulo):
         self.mensagem.connect(self._mostrar)
         self.desligou.connect(self._terminou_de_desligar)
         self.conferido.connect(self._ao_conferir)
+        self.diagnosticado.connect(self._ao_diagnosticar)
         self._conferencia = None             # o que a caixa ECI disse da mão (ou None)
         atexit.register(self._encerrar_no_fim)
 
@@ -395,7 +416,8 @@ class Protese(Modulo):
 
     def _cartao_conexao(self):
         c = Cartao('Conexão', 'Só conecta com a Mão COVVI escolhida como ferramenta na ponta '
-                   '(aba Campo do Experimento); trocar de ferramenta desliga a mão. '
+                   '(aba Campo do Experimento), ou com "Mão na bancada" marcado; trocar de '
+                   'ferramenta desliga a mão (fora do modo bancada). '
                    'A mão conversa com o computador pela caixa ECI da COVVI. '
                    '"Conectar" sobe o driver, liga o canal ECI e a energia da mão (o LED '
                    'azul acende). "Desconectar" corta a energia e encerra o driver.')
@@ -422,6 +444,30 @@ class Protese(Modulo):
         linha.addWidget(self.energia_btn)
         linha.addStretch()
         c.corpo.addLayout(linha)
+
+        linha2 = QHBoxLayout()
+        self.bancada_chk = QCheckBox('Mão na bancada (fora do robô)')
+        self.bancada_chk.setToolTip('Para testar a mão sozinha: conecta sem o robô e sem a mão '
+                                    'escolhida como ferramenta na ponta. Desmarca sozinho ao '
+                                    'fechar a interface.')
+        self.bancada_chk.toggled.connect(self._alternar_bancada)
+        linha2.addWidget(self.bancada_chk)
+        linha2.addSpacing(16)
+        self.diag_btn = QPushButton('Diagnóstico da mão')
+        self.diag_btn.setObjectName('secundario')
+        self.diag_btn.setToolTip('Pergunta à caixa ECI e à mão se estão conectadas, ligadas, '
+                                 'com erro, a bateria e o erro de cada dedo.')
+        self.diag_btn.clicked.connect(self._diagnosticar)
+        linha2.addWidget(self.diag_btn)
+        linha2.addStretch()
+        c.corpo.addLayout(linha2)
+        self.diag_txt = QLabel('')
+        self.diag_txt.setObjectName('cartaoTexto')
+        self.diag_txt.setWordWrap(True)
+        self.diag_txt.setTextFormat(Qt.PlainText)
+        self.diag_txt.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.diag_txt.hide()
+        c.corpo.addWidget(self.diag_txt)
         return c
 
     def _cartao_dedos(self):
@@ -572,9 +618,26 @@ class Protese(Modulo):
         f = f() if callable(f) else None
         return eh_mao_covvi(f)
 
+    def _na_bancada(self):
+        chk = getattr(self, 'bancada_chk', None)
+        return chk is not None and chk.isChecked()
+
+    def _pode_conectar(self):
+        return self._na_bancada() or self._mao_na_ponta()
+
+    def _alternar_bancada(self, marcado):
+        if marcado:
+            self._registrar('modo bancada: a mão conecta fora do robô.')
+        elif (self.driver.vivo() or self._deve_estar_vivo) and not self._mao_na_ponta():
+            self._registrar('modo bancada desmarcado e a mão não é a ferramenta na ponta: '
+                            'desligando a mão.')
+            self._desconectar()
+        self._atualizar_estado()
+
     def ao_mudar_ferramenta(self, ferramenta):
-        """Trocou a ferramenta na ponta: se a mão saiu, desliga a mão."""
-        if not eh_mao_covvi(ferramenta) and (self.driver.vivo() or self._deve_estar_vivo):
+        """Trocou a ferramenta na ponta: se a mão saiu, desliga a mão (menos na bancada)."""
+        if (not eh_mao_covvi(ferramenta) and not self._na_bancada()
+                and (self.driver.vivo() or self._deve_estar_vivo)):
             self._registrar('a Mão COVVI deixou de ser a ferramenta na ponta: desligando a mão.')
             self._desconectar()
         self._atualizar_estado()
@@ -600,7 +663,7 @@ class Protese(Modulo):
             texto, cor = 'Desconectando…', COR['aviso']
         elif self._timer_reconecta.isActive():
             texto, cor = 'Driver caiu: reconectando…', COR['aviso']
-        elif not vivo and not self._deve_estar_vivo and not self._mao_na_ponta():
+        elif not vivo and not self._deve_estar_vivo and not self._pode_conectar():
             texto, cor = 'A mão não é a ferramenta na ponta', COR['texto_fraco']
         elif not vivo:
             texto, cor = ('Iniciando o driver…', COR['aviso']) if self._deve_estar_vivo \
@@ -619,12 +682,14 @@ class Protese(Modulo):
         ocupado = self._desligando or self._timer_reconecta.isActive()
         self.conectar_btn.setText('Desconectar' if (vivo or self._deve_estar_vivo)
                                   else 'Conectar')
-        selecionada = self._mao_na_ponta()
+        selecionada = self._pode_conectar()
         self.conectar_btn.setEnabled(not self._desligando
                                      and (selecionada or vivo or self._deve_estar_vivo))
         self.conectar_btn.setToolTip('' if selecionada else
                                      f'Escolha "{NOME_MAO_COVVI}" como ferramenta na ponta, na '
-                                     'aba Campo do Experimento, para conectar a mão.')
+                                     'aba Campo do Experimento, ou marque "Mão na bancada" para '
+                                     'conectar a mão.')
+        self.diag_btn.setEnabled(vivo and not ocupado)
         self.ip_edit.setEnabled(not (vivo or self._deve_estar_vivo or ocupado))
         self.eci_btn.setEnabled(vivo and not ocupado)
         self.eci_btn.setText('Canal ECI: ligado' if self._eci else 'Canal ECI: desligado')
@@ -664,7 +729,8 @@ class Protese(Modulo):
         s, m = self._srv, self._msg
         for nome in ('SetCurrentGrip', 'SetDigitPosn', 'SetDigitPosnStop', 'SetHandPowerOn',
                      'SetHandPowerOff', 'SetRealtimeCfg', 'GetEciConnected', 'GetHandConnected',
-                     'GetHandPowerOn'):
+                     'GetHandPowerOn', 'GetEciPowerOn', 'GetEciError', 'GetHandError',
+                     'GetSystemStatus', 'GetEnvironmental', 'GetDigitError'):
             self._clientes[nome] = no.create_client(getattr(s, nome), f'{prefixo}/{nome}')
         for nome in ('DigitPosnAllMsg', 'DigitTouchAllMsg', 'MotorCurrentAllMsg',
                      'DigitStatusAllMsg', 'CurrentGripMsg', 'EnvironmentalMsg',
@@ -699,9 +765,10 @@ class Protese(Modulo):
             self._conectar()
 
     def _conectar(self):
-        if not self._mao_na_ponta():
+        if not self._pode_conectar():
             self._mostrar(f'A ferramenta na ponta não é a "{NOME_MAO_COVVI}". Escolha a mão na '
-                          'aba Campo do Experimento para poder conectar.', 'aviso')
+                          'aba Campo do Experimento, ou marque "Mão na bancada" para testar a '
+                          'mão fora do robô.', 'aviso')
             self._atualizar_estado()
             return
         ip = self.ip_edit.text().strip()
@@ -971,7 +1038,7 @@ class Protese(Modulo):
 
     def _reconectar(self):
         if self._deve_estar_vivo and not self._desligando:
-            if not self._mao_na_ponta():
+            if not self._pode_conectar():
                 self._deve_estar_vivo = False
                 self._atualizar_estado()
                 return
@@ -1072,6 +1139,112 @@ class Protese(Modulo):
             return
         self._por_nas_barras({k: eci_para_graus(k, getattr(leitura, f'{c}_pos'))
                               for k, c, _n in DEDOS})
+
+    # ------------------------------------------------------------------
+    # Diagnóstico da mão
+    # ------------------------------------------------------------------
+
+    def _diagnosticar(self):
+        """Faz ao driver todas as perguntas de estado da caixa ECI e da mão, ao
+        mesmo tempo, e mostra as respostas (ou "sem resposta" depois de 6 s)."""
+        if not self.driver.vivo() or self._srv is None:
+            self._mostrar('Conecte a mão (o driver) para fazer o diagnóstico.', 'aviso')
+            return
+        self._preparar_ros()
+        perguntas = [(n, None) for n, _t, _b in DIAGNOSTICO_SIM_NAO]
+        perguntas += [('GetSystemStatus', None), ('GetEnvironmental', None)]
+        perguntas += [('GetDigitError', i) for i in range(len(DEDOS))]
+        respostas = {}
+        trava = threading.Lock()
+        avisado = []
+
+        def anotar(chave, valor):
+            with trava:
+                respostas[chave] = valor
+                if len(respostas) == len(perguntas) and not avisado:
+                    avisado.append(True)
+                    self.diagnosticado.emit(dict(respostas))
+
+        def resposta(chave, futuro):
+            try:
+                anotar(chave, futuro.result().result)
+            except Exception as e:
+                anotar(chave, e)
+
+        def no_limite():
+            with trava:
+                if avisado:
+                    return
+                avisado.append(True)
+                tudo = {k: respostas.get(k) for k in perguntas}
+            self.diagnosticado.emit(tudo)
+
+        for chave in perguntas:
+            nome, dedo = chave
+            req = getattr(self._srv, nome).Request()
+            if dedo is not None:
+                req.digit = self._msg.Digit()
+                req.digit.value = dedo
+            if not self._chamar(nome, req, lambda f, k=chave: resposta(k, f)):
+                anotar(chave, 'serviço indisponível')
+        self.diag_txt.setText('Perguntando à caixa ECI e à mão…')
+        self.diag_txt.show()
+        self.diag_btn.setEnabled(False)
+        QTimer.singleShot(DIAGNOSTICO_LIMITE_MS, no_limite)
+
+    def _ao_diagnosticar(self, r):
+        linhas = []
+
+        def texto_de(valor):
+            if valor is None:
+                return f'sem resposta em {DIAGNOSTICO_LIMITE_MS // 1000} s'
+            if isinstance(valor, (str, Exception)):
+                return f'não deu para perguntar ({valor})'
+            return None
+
+        problemas = 0
+        for nome, pergunta, bom in DIAGNOSTICO_SIM_NAO:
+            v = r.get((nome, None))
+            falha = texto_de(v)
+            if falha:
+                linhas.append(f'?  {pergunta}: {falha}')
+                problemas += 1
+                continue
+            v = bool(v)
+            ok = v == bom
+            problemas += not ok
+            linhas.append(f'{"✓" if ok else "✗"}  {pergunta}: {"sim" if v else "não"}')
+        st = r.get(('GetSystemStatus', None))
+        falha = texto_de(st)
+        if falha:
+            linhas.append(f'?  Estado do sistema: {falha}')
+        else:
+            ligadas = [t for c, t in FALHAS_SISTEMA if getattr(st, c, False)]
+            problemas += bool(ligadas)
+            linhas.append(('✗  Estado do sistema: ' + ', '.join(ligadas)) if ligadas
+                          else '✓  Estado do sistema: sem falhas')
+        amb = r.get(('GetEnvironmental', None))
+        falha = texto_de(amb)
+        linhas.append(f'?  Bateria e temperatura: {falha}' if falha else
+                      f'·  Bateria {amb.battery_voltage} mV · temperatura {amb.temperature} °C · '
+                      f'umidade {amb.humidity}%')
+        dedos = []
+        for i, (_c, _f, nome) in enumerate(DEDOS):
+            e = r.get(('GetDigitError', i))
+            falha = texto_de(e)
+            if falha:
+                dedos.append(f'{nome}: {falha}')
+                continue
+            erros = [t for c, t in FALHAS_DEDO if getattr(e, c, False)]
+            if erros:
+                problemas += 1
+                dedos.append(f'{nome}: erro de {", ".join(erros)}')
+        linhas.append(('✗  Dedos: ' + '; '.join(dedos)) if dedos else '✓  Dedos: sem erros')
+        texto = '\n'.join(linhas)
+        self.diag_txt.setText(texto)
+        self.diag_txt.show()
+        self._registrar('diagnóstico da mão:\n' + texto, 'WARN' if problemas else 'INFO')
+        self._atualizar_estado()
 
     # ------------------------------------------------------------------
     # Sequência de movimentos
