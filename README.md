@@ -36,7 +36,9 @@ A base da interface:
   **Diagnóstico da mão** pergunta à caixa ECI se ela e a mão estão conectadas, ligadas e
   com erro, a bateria e o erro de cada dedo; depois de ligar a energia, a aba confere com a
   caixa se a mão ligou de fato. As mensagens do driver ficam em
-  `~/.config/iris/covvi_driver.log`. **Conectar** sobe o
+  `~/.config/iris/covvi_driver.log`. O IP da mão vem do que o cr10twin guardou neste
+  computador (`~/.config/touch_pack/robot.json`), quando existe; e, como no cr10twin, a
+  mão só conta como conectada quando o driver confirma (até 40 s). **Conectar** sobe o
   driver da COVVI (`covvi_hand_driver`) com o IP da mão, liga o canal ECI e a energia (LED
   azul); um vigia confere o driver a cada 2 s e, se ele cair, tenta de novo depois de 15 s.
   **Desconectar** (e fechar a interface) corta a energia esperando a resposta e encerra o

@@ -83,11 +83,18 @@ ECI_FECHADO = {'Thumb': 198, 'Index': 198, 'Middle': 198, 'Ring': 198, 'Little':
                'Rotate': 197}
 
 IP_PADRAO = '192.168.5.105'          # gui_constants.ROBOT_CONFIG_DEFAULTS['hand_ip']
+# Onde o cr10twin guarda o IP da mão que funcionou neste computador.
+CONFIG_TWIN = os.path.expanduser('~/.config/touch_pack/robot.json')
 PREFIXO_PADRAO = '/covvi/hand'       # eci_prefix do cr10twin
 VEL_MIN, VEL_MAX, VEL_PADRAO = 15, 100, 15   # Speed.MIN / Speed.MAX da COVVI
 
 ESPERA_ENVIO_MS = 60         # SetDigitPosn 60 ms depois do último movimento
-ESPERA_DRIVER_MS = 2200      # o driver leva ~2 s para abrir a conexão com a caixa ECI
+# O driver só está conectado à caixa ECI e com a mão energizada quando escreve
+# esta linha (cr10twin, gui_hand.HAND_READY_LINE). Processo vivo não prova nada:
+# sem rota até a caixa, ele fica de pé, travado em eci.start(), para sempre.
+LINHA_PRONTO = 'Spinning...'
+PRONTO_LIMITE_S = 40.0       # 3 tentativas × 10 s da lib eci + ~7 s da energia, com folga
+PRONTO_CONFERE_MS = 250
 ESPERA_ENERGIA_MS = 800      # liga a energia 800 ms depois do canal ECI
 TENTATIVAS_ENERGIA = 15
 ESPERA_TEMPO_REAL_MS = 600   # pede as leituras ao vivo 600 ms depois da energia
@@ -210,6 +217,18 @@ def estado_do_dedo(msg, campo):
     return ', '.join(ligados[:3]) if ligados else '—'
 
 
+def ip_do_twin(caminho=None):
+    """O IP da mão que o cr10twin usa neste computador, ou None."""
+    import json
+    try:
+        with open(caminho or CONFIG_TWIN, encoding='utf-8') as f:
+            ip = json.load(f).get('hand_ip')
+        ipaddress.ip_address(ip)
+        return ip
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def eh_mao_covvi(f):
     """True se a ferramenta `f` é a mão COVVI (a aba só conecta com ela na ponta)."""
     return bool(f) and f.get('nome') == NOME_MAO_COVVI
@@ -261,6 +280,7 @@ class DriverCovvi:
     def __init__(self):
         self.proc = None
         self.saida = deque(maxlen=40)    # últimas linhas do driver (para os avisos)
+        self.pronto = threading.Event()  # o driver escreveu LINHA_PRONTO
 
     @staticmethod
     def comando(ip, prefixo):
@@ -275,6 +295,7 @@ class DriverCovvi:
 
     def iniciar(self, ip, prefixo):
         self.saida.clear()
+        self.pronto.clear()
         try:
             os.makedirs(os.path.dirname(LOG_DRIVER), exist_ok=True)
             arquivo = open(LOG_DRIVER, 'w', encoding='utf-8')
@@ -294,6 +315,8 @@ class DriverCovvi:
                 linha = bruto.decode('utf-8', errors='replace').rstrip()
                 if linha:
                     self.saida.append(linha)
+                    if LINHA_PRONTO in linha:
+                        self.pronto.set()
                     if arquivo is not None:
                         arquivo.write(linha + '\n')
                         arquivo.flush()
@@ -424,7 +447,7 @@ class Protese(Modulo):
         linha = QHBoxLayout()
         linha.setSpacing(10)
         linha.addWidget(rotulo('IP da mão'))
-        self.ip_edit = QLineEdit(IP_PADRAO)
+        self.ip_edit = QLineEdit(ip_do_twin() or IP_PADRAO)
         self.ip_edit.setFixedWidth(150)
         linha.addWidget(self.ip_edit)
         self.conectar_btn = QPushButton('Conectar')
@@ -580,8 +603,10 @@ class Protese(Modulo):
         d = dados.get('protese')
         if not isinstance(d, dict):
             return
-        if isinstance(d.get('ip'), str) and d['ip']:
-            self.ip_edit.setText(d['ip'])
+        ip = d.get('ip')
+        # O IP padrão antigo (.105) só fica se o cr10twin não souber de outro.
+        if isinstance(ip, str) and ip and not (ip == IP_PADRAO and ip_do_twin()):
+            self.ip_edit.setText(ip)
         v = d.get('velocidade')
         if isinstance(v, (int, float)):
             self.vel_campo.setValue(int(max(VEL_MIN, min(VEL_MAX, v))))
@@ -790,13 +815,42 @@ class Protese(Modulo):
                           'iris.', 'erro')
             return
         self._deve_estar_vivo = True
-        self._subindo = True             # até _driver_subiu, quem confere é ele
+        self._subindo = True             # até o driver ficar pronto, quem confere é _esperar_pronto
         self._dados.clear()
         self._vigia.start()
-        self._mostrar(f'Iniciando o driver da mão em {ip}…', 'info')
+        self._pronto_ate = time.monotonic() + PRONTO_LIMITE_S
+        self._pronto_proc = self.driver.proc
+        self._mostrar(f'Conectando à mão em {ip}… (o driver pode levar até '
+                      f'{PRONTO_LIMITE_S:.0f} s para falar com a caixa ECI)', 'info')
         self._registrar(f'iniciando o driver da mão COVVI em {ip}.')
         self._atualizar_estado()
-        QTimer.singleShot(ESPERA_DRIVER_MS, self._driver_subiu)
+        QTimer.singleShot(PRONTO_CONFERE_MS, self._esperar_pronto)
+
+    def _esperar_pronto(self):
+        """Espera o driver escrever LINHA_PRONTO (conectado e com a mão
+        energizada), como o cr10twin. Sem isso no prazo, desiste e avisa."""
+        if (not self._deve_estar_vivo or self._desligando
+                or self.driver.proc is not self._pronto_proc):
+            return                       # desconectou ou reconectou durante a espera
+        if self.driver.pronto.is_set() or not self.driver.vivo():
+            self._driver_subiu()
+            return
+        falta = self._pronto_ate - time.monotonic()
+        if falta > 0:
+            self.chip.definir(f'Conectando… ({falta:.0f} s)', COR['aviso'])
+            QTimer.singleShot(PRONTO_CONFERE_MS, self._esperar_pronto)
+            return
+        ip = self.ip_edit.text().strip()
+        twin = ip_do_twin()
+        dica = (f' O cr10twin neste computador usa o IP {twin}: experimente esse.'
+                if twin and twin != ip else
+                ' Confira o IP, o cabo de rede e se a caixa ECI está ligada.')
+        self._registrar(f'a mão não respondeu em {PRONTO_LIMITE_S:.0f} s no IP {ip}.', 'ERROR')
+        falha = (f'A mão não respondeu em {PRONTO_LIMITE_S:.0f} s no IP {ip}: o driver não '
+                 'conseguiu falar com a caixa ECI.' + dica)
+        self._falha_conexao = falha
+        self._desconectar()
+        self._mostrar(falha, 'erro')
 
     def _driver_subiu(self):
         self._subindo = False
@@ -988,13 +1042,20 @@ class Protese(Modulo):
             self._desligar_energia_esperando(DESLIGAR_ESPERA_S)
         self.driver.encerrar()
         for falta in range(RESET_CAIXA_S, 0, -1):
-            self.mensagem.emit(f'Esperando a caixa ECI liberar a conexão: {falta} s…', 'info')
+            if not getattr(self, '_falha_conexao', None):
+                self.mensagem.emit(f'Esperando a caixa ECI liberar a conexão: {falta} s…',
+                                   'info')
             time.sleep(1.0)
         self.desligou.emit()
 
     def _terminou_de_desligar(self):
         self._desligando = False
         self._dados.clear()
+        falha, self._falha_conexao = getattr(self, '_falha_conexao', None), None
+        if falha:
+            self._mostrar(falha, 'erro')
+            self._atualizar_estado()
+            return
         self._mostrar('Mão desconectada (LED apagado).', 'info')
         self._registrar('mão COVVI desconectada.')
         self._atualizar_estado()
