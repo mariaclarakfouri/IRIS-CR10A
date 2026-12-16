@@ -105,7 +105,7 @@ RESET_CAIXA_S = 2
 DESLIGAR_ESPERA_S = 3.0
 LEITURA_VELHA_S = 1.0
 ATUALIZA_TELA_MS = 200
-CONFERE_ENERGIA_MS = 1500    # depois de ligar a energia, pergunta à caixa ECI se ligou
+CONFERE_ENERGIA_MS = 1500    # depois de pedir a energia, vê se a mão confirmou que ligou
 CONFERE_LIMITE_MS = 5000     # sem resposta nesse tempo, avisa (em vez de esperar para sempre)
 DIAGNOSTICO_LIMITE_MS = 6000
 
@@ -119,6 +119,9 @@ DIAGNOSTICO_SIM_NAO = (
     ('GetHandPowerOn', 'Energia da mão ligada (LED azul)', True),
     ('GetHandError', 'Mão com erro', False),
 )
+# Estas valem "não" no driver até a caixa ECI mandar o aviso dela: um "não"
+# aqui não prova problema, então aparece só como informação.
+DIAGNOSTICO_INFORMATIVO = ('GetEciConnected', 'GetEciPowerOn', 'GetHandPowerOn')
 FALHAS_SISTEMA = (('bluetooth_fault', 'falha no bluetooth'), ('spi_error', 'erro SPI'),
                   ('gateway_error', 'erro no gateway'),
                   ('humidity_limit', 'umidade acima do limite'),
@@ -385,6 +388,7 @@ class Protese(Modulo):
         self._desligando = False
         self._eci = False
         self._energia = False
+        self._futuro_energia = None         # resposta do último SetHandPowerOn
         self._tempo_real = False
         self._suprimir = False
         self._dados = {}                     # leituras: nome -> (msg, horário)
@@ -773,11 +777,11 @@ class Protese(Modulo):
     def _chamar(self, nome, req, ao_terminar=None):
         cli = self._cliente(nome)
         if cli is None:
-            return False
+            return None
         futuro = cli.call_async(req)
         if ao_terminar is not None:
             futuro.add_done_callback(ao_terminar)
-        return True
+        return futuro
 
     # ------------------------------------------------------------------
     # Conexão (gui_hand._connect_real_hand e seguintes)
@@ -895,22 +899,26 @@ class Protese(Modulo):
         self._ligar_energia()
 
     def _ligar_energia(self):
-        if not self._chamar('SetHandPowerOn', self._srv.SetHandPowerOn.Request()):
+        self._futuro_energia = self._chamar('SetHandPowerOn',
+                                            self._srv.SetHandPowerOn.Request())
+        if self._futuro_energia is None:
             self._mostrar('O serviço de energia ainda não está pronto; tente de novo.', 'aviso')
             return
         self._energia = True
         self._conferencia = None
-        self._mostrar('Energia pedida à mão; conferindo com a caixa ECI se ela ligou…', 'info')
+        self._mostrar('Energia pedida à mão; esperando ela confirmar que ligou…', 'info')
         self._atualizar_estado()
         QTimer.singleShot(ESPERA_TEMPO_REAL_MS, self._ligar_tempo_real)
         QTimer.singleShot(CONFERE_ENERGIA_MS, self._conferir_mao)
 
     def _conferir_mao(self):
-        """Pergunta à caixa ECI se ela está conectada, se a mão está conectada a
-        ela e se a energia da mão ligou (o pedido de energia não diz se deu certo)."""
+        """Confirma se a mão ligou. A prova é a RESPOSTA do SetHandPowerOn: o
+        driver só responde depois que a mão aparece ligada à caixa ECI.
+        GetEciConnected, GetEciPowerOn e GetHandPowerOn não servem de prova:
+        valem "não" até a caixa mandar o aviso dela, o que pode não acontecer."""
         if not (self._eci and self._energia and self.driver.vivo()):
             return
-        perguntas = ('GetEciConnected', 'GetHandConnected', 'GetHandPowerOn')
+        perguntas = ('SetHandPowerOn', 'GetHandConnected')
         respostas = {}
         trava = threading.Lock()
         avisado = []
@@ -925,7 +933,8 @@ class Protese(Modulo):
 
         def resposta(nome, futuro):
             try:
-                anotar(nome, bool(futuro.result().result))
+                valor = futuro.result().result
+                anotar(nome, True if nome == 'SetHandPowerOn' else bool(valor))
             except Exception:
                 anotar(nome, None)
 
@@ -937,45 +946,32 @@ class Protese(Modulo):
                 faltam = {n: None for n in perguntas if n not in respostas}
             self.conferido.emit({**respostas, **faltam, 'sem_resposta': True})
 
-        for nome in perguntas:
-            req = getattr(self._srv, nome).Request()
-            if not self._chamar(nome, req, lambda f, n=nome: resposta(n, f)):
-                anotar(nome, None)
+        self._futuro_energia.add_done_callback(lambda f: resposta('SetHandPowerOn', f))
+        if not self._chamar('GetHandConnected', self._srv.GetHandConnected.Request(),
+                            lambda f: resposta('GetHandConnected', f)):
+            anotar('GetHandConnected', None)
         QTimer.singleShot(CONFERE_LIMITE_MS, sem_resposta)
 
     def _ao_conferir(self, r):
         if not (self._eci and self._energia):
             return
-        eci, mao, energia = (r.get('GetEciConnected'), r.get('GetHandConnected'),
-                             r.get('GetHandPowerOn'))
-        self._conferencia = {'eci': eci is not False, 'mao': mao is not False,
-                             'energia': energia is not False}
-        if eci is False:
-            texto = ('O driver não está conectado à caixa ECI. Confira o IP e o cabo de rede da '
-                     'caixa, e se ela está ligada.')
-        elif mao is False:
-            texto = ('A caixa ECI respondeu, mas diz que a MÃO NÃO ESTÁ CONECTADA a ela: confira '
-                     'o cabo entre a mão e a caixa ECI e se a mão tem alimentação/bateria. Por '
-                     'isso o LED azul não acende e a mão não obedece.')
-        elif energia is False:
-            texto = ('A mão está conectada à caixa ECI, mas a ENERGIA NÃO LIGOU. Tente "Energia: '
-                     'desligada/ligada" de novo; se continuar, desconecte, desligue e ligue a '
-                     'caixa ECI e conecte outra vez.')
-        elif None in (eci, mao, energia):
-            self._conferencia = {'eci': eci is True, 'mao': mao is True,
-                                 'energia': energia is True}
-            texto = (f'A caixa ECI não respondeu em {CONFERE_LIMITE_MS // 1000} s se a mão '
-                     'ligou: o driver está conectado, mas a caixa ou a mão não estão respondendo. '
-                     'Confira os LEDs da mão e da caixa; desconecte, desligue e ligue a caixa '
-                     'ECI e conecte de novo.')
-        else:
-            self._mostrar('Mão conectada e ligada: a caixa ECI confirma (LED azul aceso).', 'ok')
-            self._registrar('mão COVVI conectada e ligada (confirmado pela caixa ECI).')
+        energia, mao = r.get('SetHandPowerOn'), r.get('GetHandConnected')
+        self._conferencia = {'mao': mao is not False, 'energia': energia is True}
+        if energia is True and mao is not False:
+            self._mostrar('Mão conectada e ligada (LED azul aceso).', 'ok')
+            self._registrar('mão COVVI conectada e ligada (a mão confirmou).')
             self._atualizar_estado()
             return
+        if mao is False:
+            texto = ('A caixa ECI respondeu, mas diz que a mão não está conectada a ela. Confira '
+                     'o encaixe da mão e a fonte de 24 V.')
+        else:
+            texto = (f'A mão não confirmou em {CONFERE_LIMITE_MS // 1000} s que ligou. Olhe o '
+                     'LED azul: se estiver apagado, confira a fonte de 24 V, desconecte e '
+                     'conecte de novo.')
         self._mostrar(texto + f' (Mensagens do driver em {LOG_DRIVER}.)', 'erro')
-        self._registrar(f'a mão não ligou: caixa ECI={eci}, mão conectada={mao}, '
-                        f'energia={energia}.', 'ERROR')
+        self._registrar(f'a mão não confirmou que ligou: energia={energia}, '
+                        f'mão conectada={mao}.', 'ERROR')
         self._atualizar_estado()
 
     def _ligar_tempo_real(self, tentativa=0):
@@ -1273,6 +1269,9 @@ class Protese(Modulo):
                 continue
             v = bool(v)
             ok = v == bom
+            if not ok and nome in DIAGNOSTICO_INFORMATIVO:
+                linhas.append(f'·  {pergunta}: a caixa não informou (não é erro)')
+                continue
             problemas += not ok
             linhas.append(f'{"✓" if ok else "✗"}  {pergunta}: {"sim" if v else "não"}')
         st = r.get(('GetSystemStatus', None))
@@ -1286,8 +1285,8 @@ class Protese(Modulo):
                           else '✓  Estado do sistema: sem falhas')
         amb = r.get(('GetEnvironmental', None))
         falha = texto_de(amb)
-        linhas.append(f'?  Bateria e temperatura: {falha}' if falha else
-                      f'·  Bateria {amb.battery_voltage} mV · temperatura {amb.temperature} °C · '
+        linhas.append(f'?  Tensão e temperatura: {falha}' if falha else
+                      f'·  Tensão {amb.battery_voltage} mV · temperatura {amb.temperature} °C · '
                       f'umidade {amb.humidity}%')
         dedos = []
         for i, (_c, _f, nome) in enumerate(DEDOS):

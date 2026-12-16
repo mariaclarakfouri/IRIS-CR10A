@@ -34,8 +34,8 @@ A base da interface:
   ferramenta com a mão conectada desliga a mão. Para testar a mão sozinha, fora do robô,
   marque **Mão na bancada**: conecta sem o robô e sem escolher a ferramenta.
   **Diagnóstico da mão** pergunta à caixa ECI se ela e a mão estão conectadas, ligadas e
-  com erro, a bateria e o erro de cada dedo; depois de ligar a energia, a aba confere com a
-  caixa se a mão ligou de fato. As mensagens do driver ficam em
+  com erro, a tensão e o erro de cada dedo; depois de pedir a energia, a aba espera a mão
+  confirmar que ligou. As mensagens do driver ficam em
   `~/.config/iris/covvi_driver.log`. O IP da mão vem do que o cr10twin guardou neste
   computador (`~/.config/touch_pack/robot.json`), quando existe; e, como no cr10twin, a
   mão só conta como conectada quando o driver confirma (até 40 s). **Conectar** sobe o
